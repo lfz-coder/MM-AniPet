@@ -1,0 +1,30 @@
+{
+  "servers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "~/Documents"],
+      "enabled": false,
+      "tool_risk_overrides": {
+        "read_file": "auto",
+        "write_file": "confirm",
+        "delete_file": "blocked"
+      }
+    },
+    "memory": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-memory"],
+      "enabled": false,
+      "tool_risk_overrides": {}
+    },
+    "brave-search": {
+      "command": "npx",
+      "args": ["-y", "@anthropic/mcp-server-brave-search"],
+      "env": {"BRAVE_API_KEY": "${BRAVE_API_KEY}"},
+      "enabled": false,
+      "tool_risk_overrides": {
+        "search": "confirm",
+        "local_search": "confirm"
+      }
+    }
+  }
+}

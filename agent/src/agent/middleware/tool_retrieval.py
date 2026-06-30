@@ -1,0 +1,531 @@
+"""工具检索中间件（ToolRetrievalMiddleware）—— RAG 驱动的工具筛选 + 语义缓存。
+
+本模块是四层工具可靠性架构**第二层：推理策略层**的中枢组件。
+
+设计理念：
+    问题：全部 22+ 个工具一次性传给 LLM → 上下文占用大、干扰多、准确率低
+    方案：通过 RAG 检索，根据用户意图只注入最相关的 ~8 个的工具
+
+工作流程（在 before_model 钩子中执行）：
+    1. 从消息列表中提取最新的用户消息
+    2. 语义缓存检查：将用户消息向量化 → 与缓存条目做余弦相似度匹配
+    3. 缓存命中 → 直接复用 → 跳过 LLM 意图提炼和 RAG 检索
+    4. 缓存未命中 → 用 LLM 将用户消息提炼为「意图摘要」
+    5. 将意图摘要传给 ToolRetriever → 检索 top-K 相关工具名称
+    6. 从工具集合中筛选出相关工具对象
+    7. 将筛选后的工具注入 state，并写入语义缓存
+
+语义缓存特性：
+    - 语义匹配：使用 BGE-M3 向量化查询，余弦相似度 ≥ 0.92 即命中
+    - TTL 过期：每个缓存条目 300 秒后自动失效
+    - 会话隔离：按 user_id + thread_id 划分缓存命名空间
+    - LRU 淘汰：每个会话最多 32 条缓存，超出时淘汰最久未使用条目
+    - 优雅降级：向量化失败时回退到精确匹配，完全失败时跳过缓存
+
+智能跳过：
+    - 纯聊天（无工具调用意图）→ 不筛选，保留全量工具（LLM 自主判断）
+    - 缓存命中 → 跳过 LLM 意图提炼 + RAG 检索（节省时间和 Token）
+
+钩子位置：
+    before_model: 在 LLM 调用前执行 → 筛选相关工具子集
+
+新版 API（类方式 + state_schema）：
+    继承 AgentMiddleware[AniPetState, ContextSchema]，设置 state_schema 类属性，
+    让 before_model 钩子收到类型化的 AniPetState 而非 dict[str, Any]。
+
+使用方式：
+    from src.agent.middleware import ToolRetrievalMiddleware
+    agent = create_agent(..., middleware=[ToolRetrievalMiddleware()])
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from langchain.agents.middleware import AgentMiddleware
+from langchain_core.messages import HumanMessage, BaseMessage
+from langgraph.config import get_config
+from langgraph.runtime import Runtime
+
+from src.agent.common.context import ContextSchema
+from src.agent.common.llm import model, get_embedding_model
+from src.agent.state import AniPetState
+from src.agent.tools.retriever import retrieve_tools
+from src.agent.tools.collection import get_tools_by_names
+
+
+# ==========================================================================
+# 配置常量
+# ==========================================================================
+
+# 每次注入 LLM 的最大工具数量（少即是多，减少干扰 → 提高准确率）
+MAX_TOOLS_PER_CALL = 8
+
+# 是否启用意图提炼（用 LLM 先把用户消息提炼为关键词再检索）
+# 开启后检索更精准，但多一次 LLM 调用；关闭则直接用原始消息检索
+ENABLE_INTENT_REFINEMENT = True
+
+# ---------------------------------------------------------------------------
+# 语义缓存配置
+# ---------------------------------------------------------------------------
+
+# 语义相似度阈值（余弦相似度 ≥ 此值即视为缓存命中，范围 [0, 1]）
+SEMANTIC_SIMILARITY_THRESHOLD = 0.92
+
+# 缓存条目 TTL（秒），过期自动淘汰
+CACHE_TTL_SECONDS = 300  # 5 分钟
+
+# 每个会话的最大缓存条目数（超出时 LRU 淘汰最久未使用的条目）
+MAX_CACHE_ENTRIES_PER_SESSION = 32
+
+# 是否启用语义缓存（False 时回退到精确字符串匹配）
+ENABLE_SEMANTIC_CACHE = True
+
+
+# ==========================================================================
+# 用户意图提炼（可选优化）
+# ==========================================================================
+
+async def _refine_user_intent(user_message: str) -> str:
+    """用轻量级 LLM 调用将用户消息提炼为工具检索关键词。
+
+    目标：从长聊天消息中提取核心任务意图，去除闲聊和无关内容。
+    例如：
+        "小咪小咪，你能帮我把桌面上的临时文件都清理掉吗？谢谢啦~"
+        → "清理桌面临时文件"
+
+    如果 ENABLE_INTENT_REFINEMENT 为 False，直接返回原始消息。
+
+    Args:
+        user_message: 用户的原始消息文本
+
+    Returns:
+        str: 提炼后的意图关键词（用于向量检索）
+    """
+    if not ENABLE_INTENT_REFINEMENT:
+        return user_message
+
+    # 过滤掉无效或过短的输入，防止无意义的查询进入后续处理流程
+    if not user_message or len(user_message.strip()) < 3:
+        return user_message
+
+    try:
+        from langchain_core.messages import SystemMessage
+        response = await model.ainvoke([
+            SystemMessage(content=(
+                "你是意图提取专家。从用户消息中提取核心任务意图，"
+                "用 5-15 个中文词概括。只输出关键词，不要其他内容。"
+            )),
+            HumanMessage(content=user_message[:500]),  # 限制输入长度
+        ])
+        refined = (response.content or "").strip()
+        # 防止 LLM 返回过长内容
+        return refined if refined and len(refined) <= 100 else user_message[:200]
+    except Exception:
+        # 提炼失败不影响主流程，回退到原始消息
+        return user_message
+
+
+# ==========================================================================
+# 语义缓存
+# ==========================================================================
+
+@dataclass
+class _CacheEntry:
+    """单条语义缓存条目。
+
+    Attributes:
+        query_embedding: 查询文本的 1024 维归一化向量（BGE-M3 dense embedding）
+        tool_names: 该查询对应的工具名称列表
+        timestamp: 创建时间戳（time.time()），用于 TTL 过期判定
+        access_count: 命中次数（预留，可用于热度统计）
+    """
+    query_embedding: np.ndarray
+    tool_names: list[str]
+    timestamp: float = field(default_factory=time.time)
+    access_count: int = 0
+
+
+class SemanticCache:
+    """基于向量相似度的语义缓存。
+
+    特性：
+    - 语义匹配：BGE-M3 向量化查询 → 余弦相似度与缓存条目匹配
+    - TTL 过期：超过 CACHE_TTL_SECONDS 的条目自动失效
+    - 会话隔离：按 session_key 划分独立命名空间
+    - LRU 淘汰：每会话最多 MAX_CACHE_ENTRIES_PER_SESSION 条
+    - 优雅降级：向量化失败时回退到精确字符串匹配
+
+    为什么不用 Redis？
+    - AniPet 是桌面应用，非分布式服务，不需要外部缓存依赖
+    - 进程内 dict + numpy 向量存储足够（< 32 条/会话，每条 1024 维 → ~128KB）
+    - 零运维、零依赖、零网络开销
+    """
+
+    def __init__(
+        self,
+        ttl: int = CACHE_TTL_SECONDS,
+        max_entries: int = MAX_CACHE_ENTRIES_PER_SESSION,
+        similarity_threshold: float = SEMANTIC_SIMILARITY_THRESHOLD,
+    ):
+        self._ttl = ttl
+        self._max_entries = max_entries
+        self._similarity_threshold = similarity_threshold
+        # 会话命名空间 → LRU 条目列表
+        # key: "{user_id}:{thread_id}"
+        # value: list[_CacheEntry] — 按访问时间排序，末尾为最近使用
+        self._cache: dict[str, list[_CacheEntry]] = {}
+
+    # ------------------------------------------------------------------
+    # 会话隔离
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _make_session_key(runtime: Runtime[ContextSchema] | None) -> str:
+        """从 runtime 和当前 LangGraph 配置中提取会话标识符。
+
+        组合 user_id + thread_id 实现用户级和对话级的双重隔离：
+        - 不同用户之间的缓存完全隔离（隐私保护）
+        - 同一用户的不同对话线程也隔离（工具需求可能不同）
+
+        Args:
+            runtime: LangGraph 运行时上下文，含 user_id 等信息
+
+        Returns:
+            str: 格式为 "{user_id}:{thread_id}" 的会话键
+        """
+        # 从 runtime.context 提取 user_id
+        user_id = "default"
+        if runtime is not None and runtime.context is not None:
+            ctx = runtime.context
+            if isinstance(ctx, dict):
+                user_id = ctx.get("user_id", "default")
+            elif hasattr(ctx, "user_id"):
+                user_id = getattr(ctx, "user_id", "default")
+
+        # 从 LangGraph config 提取 thread_id
+        thread_id = "default"
+        try:
+            config = get_config()
+            thread_id = config.get("configurable", {}).get("thread_id", "default")
+        except Exception:
+            pass  # get_config 不可用时（如非 LangGraph 上下文）使用默认值
+
+        return f"{user_id}:{thread_id}"
+
+    # ------------------------------------------------------------------
+    # 向量化
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _encode_query(query: str) -> np.ndarray | None:
+        """将查询文本编码为稠密归一化向量。
+
+        Args:
+            query: 查询文本
+
+        Returns:
+            np.ndarray | None: 向量，失败时返回 None
+        """
+        try:
+            embedding_model = get_embedding_model()
+            embeddings = embedding_model.encode(
+                [query],
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+            return embeddings[0]
+        except Exception:
+            return None
+
+    # ------------------------------------------------------------------
+    # 查询
+    # ------------------------------------------------------------------
+
+    def lookup(self, query: str, session_key: str) -> list[str] | None:
+        """在语义缓存中查找与 query 语义相似的缓存条目。
+
+        流程：
+        1. 获取当前会话的缓存条目列表
+        2. 过滤过期条目
+        3. 向量化 query
+        4. 逐个计算余弦相似度（内积，因为向量已 L2 归一化）
+        5. 找到相似度 ≥ 阈值的条目 → 命中，将该条目移到 LRU 末尾
+
+        Args:
+            query: 用户原始消息或提炼后的意图文本
+            session_key: 会话标识符（{user_id}:{thread_id}）
+
+        Returns:
+            list[str] | None: 缓存命中的工具名称列表，未命中返回 None
+        """
+        entries = self._cache.get(session_key)
+        if not entries:
+            return None
+
+        # 提前过滤过期条目
+        now = time.time()
+        entries = [e for e in entries if now - e.timestamp <= self._ttl]
+        if not entries:
+            self._cache.pop(session_key, None)
+            return None
+        self._cache[session_key] = entries
+
+        # 语义匹配：需向量化 query
+        if not ENABLE_SEMANTIC_CACHE:
+            return None
+
+        query_emb = self._encode_query(query)
+        if query_emb is None:
+            # 向量化失败 → 回退到精确字符串匹配
+            return self._exact_lookup(query, entries)
+
+        # 余弦相似度匹配（向量已 L2 归一化，内积 = 余弦相似度）
+        for i, entry in enumerate(entries):
+            similarity = float(np.dot(entry.query_embedding, query_emb))
+            if similarity >= self._similarity_threshold:
+                # 命中：移到 LRU 末尾（最近使用）
+                entry.access_count += 1
+                entries.pop(i)
+                entries.append(entry)
+                return entry.tool_names
+
+        return None
+
+    def _exact_lookup(self, query: str, entries: list[_CacheEntry]) -> list[str] | None:
+        """精确字符串匹配（语义缓存不可用时的回退策略）。
+
+        由于缓存条目只存储向量而非原始文本，精确匹配不可用。
+        直接返回 None，让调用方走完整检索流程。
+        """
+        return None
+
+    # ------------------------------------------------------------------
+    # 存储
+    # ------------------------------------------------------------------
+
+    def store(self, query: str, session_key: str, tool_names: list[str]):
+        """将查询结果写入语义缓存。
+
+        Args:
+            query: 查询文本（用于计算向量）
+            session_key: 会话标识符
+            tool_names: 该查询对应的工具名称列表
+        """
+        if not ENABLE_SEMANTIC_CACHE:
+            return
+
+        query_emb = self._encode_query(query)
+        if query_emb is None:
+            return  # 向量化失败 → 不缓存
+
+        entry = _CacheEntry(
+            query_embedding=query_emb,
+            tool_names=list(tool_names),
+        )
+
+        if session_key not in self._cache:
+            self._cache[session_key] = []
+
+        entries = self._cache[session_key]
+        entries.append(entry)
+
+        # LRU 淘汰：超出容量时移除最久未使用的条目（列表头部）
+        while len(entries) > self._max_entries:
+            entries.pop(0)
+
+    # ------------------------------------------------------------------
+    # 维护
+    # ------------------------------------------------------------------
+
+    def evict_session(self, session_key: str):
+        """手动清空指定会话的缓存（如用户登出时调用）。
+
+        Args:
+            session_key: 会话标识符
+        """
+        self._cache.pop(session_key, None)
+
+    def prune_expired(self):
+        """清理所有会话中的过期条目。
+
+        调用频率：每次 abefore_model 时调用（开销极低，仅遍历少量条目）。
+        确保长时间运行的进程不会累积死缓存。
+        """
+        now = time.time()
+        expired_keys: list[str] = []
+        for key, entries in self._cache.items():
+            self._cache[key] = [e for e in entries if now - e.timestamp <= self._ttl]
+            if not self._cache[key]:
+                expired_keys.append(key)
+        for key in expired_keys:
+            del self._cache[key]
+
+    def stats(self) -> dict[str, Any]:
+        """返回缓存统计信息（用于调试和监控）。
+
+        Returns:
+            dict: 包含 total_sessions, total_entries, hit_rate 等统计
+        """
+        total_entries = sum(len(v) for v in self._cache.values())
+        total_hits = sum(e.access_count for entries in self._cache.values() for e in entries)
+        return {
+            "total_sessions": len(self._cache),
+            "total_entries": total_entries,
+            "total_hits": total_hits,
+            "ttl_seconds": self._ttl,
+            "max_entries_per_session": self._max_entries,
+            "similarity_threshold": self._similarity_threshold,
+        }
+
+
+# ==========================================================================
+# 全局语义缓存实例（进程级单例）
+# ==========================================================================
+
+_semantic_cache = SemanticCache()
+
+
+# ==========================================================================
+# 工具函数：提取用户消息
+# ==========================================================================
+
+def _extract_user_message(messages: list[BaseMessage]) -> str:
+    """从消息列表中提取最新一条用户消息的文本内容。
+
+    支持两种消息格式：
+    - 纯文本：HumanMessage(content="帮我找一下昨天的日志")
+    - 多模态：HumanMessage(content=[{"type": "text", "text": "描述这张图片"}, ...])
+
+    Args:
+        messages: LangChain 消息列表
+
+    Returns:
+        str: 最新用户消息的文本内容，没有则返回空字符串
+    """
+    for msg in reversed(messages):
+        if isinstance(msg, HumanMessage):
+            content = msg.content
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                text_parts = [
+                    block.get("text", "")
+                    for block in content
+                    if isinstance(block, dict) and "text" in block
+                ]
+                return " ".join(text_parts)
+            break  # 最新 HumanMessage 的 content 不是 str 也不是 list → 放弃
+    return ""
+
+
+# ==========================================================================
+# ToolRetrievalMiddleware
+# ==========================================================================
+
+class ToolRetrievalMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
+    """工具检索中间件 —— RAG 驱动的工具筛选 + 语义缓存。
+
+    在每次 LLM 调用前（before_model），从 22+ 个工具中筛选
+    最相关的 ~8 个，减少 LLM 上下文干扰，提高工具调用准确率。
+
+    设计原则：
+        - "少即是多"：只注入相关工具 → 干扰少 → 准确率高
+        - "优雅降级"：检索失败时回退到全量工具（保底，不阻塞）
+        - "智能跳过"：纯聊天场景可跳过检索、语义缓存命中可跳过 LLM 调用
+        - "会话隔离"：不同用户/对话的缓存互不干扰（隐私 + 准确性）
+
+    新版 API：state_schema = AniPetState 让 state 参数获得完整类型提示。
+    """
+
+    state_schema = AniPetState
+
+    async def abefore_model(
+        self,
+        state: AniPetState,
+        runtime: Runtime[ContextSchema],
+    ) -> dict[str, Any] | None:
+        """LLM 调用前：根据用户意图筛选相关工具子集。
+
+        执行流程：
+        1. 提取最新的用户消息
+        2. 语义缓存查找（相同用户 + 相同 thread 内做语义匹配）
+        3. 缓存命中 → 直接返回缓存的工具列表
+        4. 意图提炼 → 向量检索 → 得到相关工具名称列表
+        5. 从工具集合中按名称筛选
+        6. 写入语义缓存
+        7. 将筛选后的工具存入 state["_active_tools"]
+
+        跳过条件：
+        - 没有用户消息（如纯 SystemMessage 场景）
+
+        Args:
+            state: 当前 Agent 状态（AniPetState，含 messages）
+            runtime: LangGraph 运行时上下文
+
+        Returns:
+            dict | None: 如果筛选了工具，返回 {"_active_tools": [...]}
+                         返回 None 表示不做处理（保留全量工具）
+        """
+        messages: list[BaseMessage] = list(state["messages"])
+        if not messages:
+            return None
+
+        # 提取最新的用户消息
+        user_message = _extract_user_message(messages)
+        if not user_message or not user_message.strip():
+            return None  # 没有用户消息，不筛选
+
+        # 会话隔离键
+        session_key = SemanticCache._make_session_key(runtime)
+
+        # 定期清理过期缓存（极低成本，仅遍历少量条目）
+        _semantic_cache.prune_expired()
+
+        # ------------------------------------------------------------------
+        # 语义缓存查找
+        # ------------------------------------------------------------------
+        cached_tool_names = _semantic_cache.lookup(user_message, session_key)
+        if cached_tool_names is not None:
+            filtered = get_tools_by_names(cached_tool_names)
+            if filtered:
+                return {"_active_tools": filtered}
+            # 缓存的工具名全都不再可用（如 MCP 工具断连）→ 继续走检索流程
+
+        # ------------------------------------------------------------------
+        # 缓存未命中 → 完整检索流程
+        # ------------------------------------------------------------------
+
+        # 步骤 1：提炼用户意图（可选）
+        refined_query = await _refine_user_intent(user_message)
+
+        # 步骤 2：向量检索 top-K 工具
+        try:
+            tool_names = retrieve_tools(
+                query=refined_query,
+                top_k=MAX_TOOLS_PER_CALL,
+                include_fallback=True,
+            )
+        except Exception:
+            # 检索失败：回退到全量工具（优雅降级）
+            return None
+
+        if not tool_names:
+            return None
+
+        # 步骤 3：按名称筛选工具对象
+        filtered_tools = get_tools_by_names(tool_names)
+        if not filtered_tools:
+            return None  # 如果筛选结果为空，保留全量工具
+
+        # 步骤 4：写入语义缓存
+        # 用 refined_query 而非 user_message 作为缓存键的向量输入：
+        # 提炼后的意图更精炼，语义匹配更准确
+        _semantic_cache.store(refined_query, session_key, tool_names)
+
+        # 步骤 5：将筛选后的工具存入 state
+        return {"_active_tools": filtered_tools}

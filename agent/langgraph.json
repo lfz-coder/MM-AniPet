@@ -1,0 +1,13 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "agent": "./src/agent/graphs/agent_graph.py:agent_graph",
+    "rag_agent": "./src/agent/graphs/rag_graph.py:rag_graph",
+    "rag_ingest_agent": "./src/agent/graphs/rag_ingest_graph.py:rag_ingest_graph",
+    "reflect_agent": "./src/agent/modes/reflect.py:reflect_graph",
+    "orchestrator_agent": "./src/agent/modes/orchestrator.py:orchestrator_graph",
+    "supervisor_agent": "./src/agent/modes/supervisor.py:supervisor_graph"
+  },
+  "env": ".env",
+  "image_distro": "wolfi"
+}

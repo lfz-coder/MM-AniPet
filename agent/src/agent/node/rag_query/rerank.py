@@ -1,0 +1,99 @@
+"""重排序节点（rerank.py）
+===============================
+在 RAG 查询流水线中的角色定位：
+  处于流水线的**第四阶段**（候选精排），位于混合检索之后、上下文压缩之前。
+  对混合检索返回的15个候选文档块进行精细化重排序，
+  使用 Cross-Encoder 模型逐一评估每个文档块与查询的深度语义相关性，
+  最终输出 top-8 个最相关的文档块供后续生成使用。
+
+所属流水线阶段：
+  RAG查询流水线 → [rewrite_query] → [hyde] → [retrieve] → [rerank] → [compress] → [generate_rag]
+
+核心算法——Cross-Encoder 精排 vs Bi-Encoder 初排：
+  - Bi-Encoder（双塔模型）：
+    将查询和文档分别独立编码为向量，通过向量内积/余弦相似度比较。
+    优势是速度快（文档向量可预计算），适合大规模初排/召回。
+    劣势是查询与文档之间没有交叉注意力，无法捕捉深层的词级交互。
+  - Cross-Encoder（交叉编码器）：
+    将 (查询, 文档) 拼接为一个输入序列，
+    通过 Transformer 模型进行全自注意力计算，直接输出相关性分数。
+    优势是精确度高，能捕捉复杂的语义匹配关系。
+    劣势是速度慢（无法预计算），适合在小规模候选集上精排。
+
+  本节点使用的 BGE-Reranker-v2-m3 是 BAAI 发布的 Cross-Encoder 重排序模型，
+  在中文和英文文档重排序任务上均有出色表现。
+
+降级策略：
+  当 Cross-Encoder 重排序失败时（如模型未加载、推理异常等），
+  回退为直接截取混合检索结果的前8个文档块。
+  虽然失去了精排带来的准确度提升，
+  但保证了系统可用性（混合检索的初始排序本身已具有一定的相关性排序能力）。
+"""
+
+from typing import Any
+
+from langgraph.runtime import Runtime
+
+from src.agent.common.context import ContextSchema
+from src.agent.state.rag import RAGState
+from src.agent.rag.reranker import rerank
+
+
+async def rerank_node(
+    state: RAGState,
+    runtime: Runtime[ContextSchema],
+) -> dict[str, Any]:
+    """使用 Cross-Encoder 对检索结果进行重排序，精选 top-8 最相关文档块。
+
+    设计理由：
+      混合检索返回的候选集（15个文档块）的排序基于向量相似度和关键词匹配的融合分数，
+      这个分数能够区分大致相关与不相关的文档，但对"高度相关"与"一般相关"的区分能力较弱。
+      Cross-Encoder 将查询与文档拼接后通过完整的 Transformer 推理，
+      能够捕捉深层的语义匹配信号，从而更准确地区分文档的相关性等级。
+
+      截取 top-8 而非全部15个的原因：
+      上下文窗口有限，提供给生成模型的文档块数量需要控制在合理范围内。
+      8个文档块（每个约 500-1000 tokens）总计约 4000-8000 tokens，
+      留出足够空间给系统提示和用户查询。
+
+    参数：
+      state (RAGState):
+        当前 RAG 图状态，包含：
+          - \"retrieved_chunks\" (list): 混合检索节点输出的候选文档块列表（最多15个）。
+          - \"rewritten_query\" (str, 优先): 经查询改写后的查询文本，用于重排序评分。
+          - \"query\" (str, 降级): 原始查询，当 rewritten_query 为空时使用。
+      runtime (Runtime[ContextSchema]):
+        LangGraph 运行时，携带应用上下文配置。
+
+    返回值：
+      dict[str, Any]:
+        - \"reranked_chunks\" (list): 重排序后的文档块列表，按相关性降序排列，最多8个。
+          每个元素结构与输入文档块相同，但 score 字段更新为 Cross-Encoder 得分。
+          失败时返回原始候选集的前8个作为降级结果。
+        - \"error\" (str, 可选): 重排序异常时的错误信息。
+
+    边界情况处理：
+      - 候选集为空 → 直接返回空列表，不做重排序。
+      - Cross-Encoder 异常 → 降级为截取前8个候选文档块，保证下游可用。
+    """
+    chunks = state.get("retrieved_chunks", [])
+    query = state.get("rewritten_query") or state.get("query", "")
+
+    # ----- 候选集为空：无需重排序，直接返回空列表 -----
+    if not chunks:
+        return {"reranked_chunks": []}
+
+    try:
+        # ----- 调用 Cross-Encoder 重排序 -----
+        # rerank() 函数对每个 (query, chunk) 对进行联合编码并打分，
+        # 按 Cross-Encoder 分数降序排列，截取 top_k=8 返回。
+        reranked = rerank(query, chunks, top_k=8)
+        return {"reranked_chunks": reranked}
+    except Exception as e:
+        # ----- 重排序失败降级：直接使用原始候选集的前8个 -----
+        # 设计考量：
+        #   混合检索（dense + sparse）本身返回的顺序已有一定的相关性排序能力。
+        #   在 Cross-Encoder 不可用时，按原始顺序截取前8个作为保守策略，
+        #   确保下游节点能获得（虽然不是最精确的）候选文档。
+        #   等效于退化为"不精排的 RAG 流水线"。
+        return {"reranked_chunks": chunks[:8], "error": str(e)}

@@ -1,0 +1,86 @@
+[project]
+name = "anipet-agent"
+version = "1.0.0"
+description = "AniPet桌面宠物AI助手 — LangGraph Agent"
+authors = [
+    { name = "small-entrepreneur" },
+]
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "langgraph>=1.0.0",
+    "langchain-deepseek>=0.1.0",
+    "langchain-core>=0.3.0",
+    "langchain-huggingface>=0.2.0",   # LangChain HuggingFace 集成（HuggingFaceEmbeddings）
+    "langchain-community>=0.3.0",     # LangChain 社区加载器（文档加载器 + 分割器）
+    "langchain-text-splitters>=0.3.0",# LangChain 文本分割器（递归/代码/HTML/Markdown）
+    "python-dotenv>=1.0.1",
+    "pyautogui>=0.9.54",
+    "Pillow>=10.0.0",
+    "psutil>=5.9.0",
+    # RAG 核心
+    "redis>=5.0.0",                 # Redis 客户端
+    "langchain-redis>=0.1.0",       # LangChain Redis 集成（RedisVectorStore）
+    "psycopg2-binary>=2.9.0",      # PostgreSQL 数据库驱动（元数据 + 全文检索）
+    # "chromadb>=0.5.0",            # ChromaDB（已切换到 Redis，保留注释供回退参考）
+    "pymupdf>=1.24.0",              # PDF 解析
+    "pdfplumber>=0.11.0",           # PDF 表格提取
+    "python-docx>=1.1.0",           # Word 解析
+    "sentence-transformers>=3.0.0", # BGE embedding
+    "rank-bm25>=0.2.2",             # BM25 稀疏检索
+    "httpx>=0.28.0",                # HTTP 客户端（网页抓取）
+    "html2text>=2024.0",            # HTML → Markdown
+    "duckduckgo-search>=6.0.0",
+    "tiktoken>=0.7.0",               # Token 精确计数（官方 trim_messages 配合使用）
+]
+# MCP 集成（可选增强 —— 动态工具发现）
+mcp = ["langchain-mcp-adapters>=0.1.0"]
+
+[project.optional-dependencies]
+dev = ["mypy>=1.11.1", "ruff>=0.6.1"]
+
+[dependency-groups]
+dev = [
+    "anyio>=4.7.0",
+    "langgraph-cli[inmem]>=0.4.14,<0.5.0",
+    "langgraph-api>=0.10.0,<0.11.0",
+    "langgraph-runtime-inmem>=0.30.0,<0.31.0",
+    "mypy>=1.13.0",
+    "pytest>=9.0.3",
+    "ruff>=0.8.2",
+]
+
+[build-system]
+requires = ["setuptools>=73.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["agent"]
+[tool.setuptools.package-dir]
+"agent" = "src/agent"
+
+[tool.setuptools.package-data]
+"*" = ["py.typed"]
+
+[tool.ruff]
+lint.select = [
+    "E",    # pycodestyle
+    "F",    # pyflakes
+    "I",    # isort
+    "D",    # pydocstyle
+    "D401", # First line should be in imperative mood
+    "T201",
+    "UP",
+]
+lint.ignore = [
+    "UP006",
+    "UP007",
+    "UP035",
+    "D417",
+    "E501",
+]
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D", "UP"]
+[tool.ruff.lint.pydocstyle]
+convention = "google"
