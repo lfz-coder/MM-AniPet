@@ -27,12 +27,14 @@ set(SOURCES
     src/ChatWindow.cpp
     src/SettingsDialog.cpp
     src/SpineRenderer.cpp
+    src/SpriteRenderer.cpp
     src/DragHandler.cpp
     src/BackendClient.cpp
     src/SpeechPlayer.cpp
     src/PetStatus.cpp
     src/VoiceManager.cpp
-    src/AgentPanel.cpp
+    src/KnowledgeWindow.cpp
+    src/ControlPanel.cpp
 )
 
 # ── 头文件列表 ——————————————————————————————————————————————————
@@ -42,13 +44,17 @@ set(HEADERS
     src/ChatWindow.h
     src/SettingsDialog.h
     src/SpineRenderer.h
+    src/SpriteRenderer.h
     src/DragHandler.h
     src/BackendClient.h
     src/SpeechPlayer.h
     src/PetStatus.h
     src/VoiceManager.h
-    src/AgentPanel.h
+    src/KnowledgeWindow.h
+    src/ControlPanel.h
     src/MarkdownParser.h
+    src/ThemeConstants.h
+    src/StyleSheet.h
 )
 
 # ── 主可执行文件 ————————————————————————————————————————————————
@@ -94,11 +100,11 @@ target_include_directories(anipet PRIVATE ${SPINE_CPP_38_DIR}/spine-cpp/include)
 # target_include_directories(test_spine38 PRIVATE ${SPINE_CPP_38_DIR}/spine-cpp/include)
 
 # ============================================================================
-# 集成测试可执行文件
+# 集成测试可执行文件（测试文件暂缺，已注释）
 # ============================================================================
-add_executable(anipet_test
-    ../tests/frontend/test_backend_client.cpp
-    src/BackendClient.cpp
-)
-target_link_libraries(anipet_test PRIVATE Qt6::Core Qt6::Network Qt6::WebSockets Qt6::Test)
-target_include_directories(anipet_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+# add_executable(anipet_test
+#     ../tests/frontend/test_backend_client.cpp
+#     src/BackendClient.cpp
+# )
+# target_link_libraries(anipet_test PRIVATE Qt6::Core Qt6::Network Qt6::WebSockets Qt6::Test)
+# target_include_directories(anipet_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
