@@ -17,7 +17,9 @@
 #include <QWidget>
 #include <QMenu>
 #include <QTimer>
+#include <QPropertyAnimation>
 #include "SpineRenderer.h"
+#include "SpriteRenderer.h"
 #include "DragHandler.h"
 
 /**
@@ -30,6 +32,10 @@
 class PetWidget : public QWidget
 {
     Q_OBJECT
+    Q_PROPERTY(qreal bubbleOpacity READ bubbleOpacity WRITE setBubbleOpacity)
+
+    qreal bubbleOpacity() const { return m_bubbleOpacity; }
+    void setBubbleOpacity(qreal opacity);
 
 public:
     /**
@@ -74,9 +80,6 @@ signals:
     /// 请求退出应用程序
     void exitRequested();
 
-    /// 通知外部文件已被拖放投喂
-    void fileFed();
-
     /// 通知宠物被抚摸（单击触发）
     void petted();
 
@@ -92,8 +95,8 @@ signals:
      */
     void speechToggled(bool enabled);
 
-    /// 请求打开 Agent 面板
-    void openAgentRequested();
+    /// 请求打开知识库窗口
+    void openKnowledgeRequested();
 
 protected:
     /**
@@ -120,18 +123,6 @@ protected:
      */
     void mouseReleaseEvent(QMouseEvent *event) override;
 
-    /**
-     * @brief 处理拖放进入事件
-     * @param event 拖放事件对象
-     */
-    void dragEnterEvent(QDragEnterEvent *event) override;
-
-    /**
-     * @brief 处理拖放释放事件
-     * @param event 拖放事件对象
-     */
-    void dropEvent(QDropEvent *event) override;
-
 private:
     /**
      * @brief 初始化右键菜单项及动作
@@ -149,6 +140,8 @@ private:
     void playReaction();
 
     SpineRenderer m_renderer;       ///< Spine 骨骼动画渲染器实例
+    SpriteRenderer m_fallback;      ///< 回退用程序化矢量渲染器（Spine 不可用时使用）
+    bool m_spineLoaded = false;     ///< Spine 是否成功加载
     QMap<SpineRenderer::PetState, QString> m_moodAnimations;  ///< 情绪状态到动画名称的映射表
 
 public:
@@ -197,4 +190,8 @@ public:
     bool m_listening = false;       ///< 是否处于语音监听状态
     QTimer m_listenAnimTimer;       ///< 语音监听动画更新定时器
     int m_listenDots = 0;           ///< 监听状态的点动画计数，范围通常为 0-3
+
+    QPropertyAnimation m_bubbleAnim;     ///< 气泡透明度动画
+    qreal m_bubbleOpacity = 0.0;         ///< 当前气泡透明度
+    int m_bubbleTranslateY = 0;           ///< 气泡 Y 偏移（动画用）
 };
