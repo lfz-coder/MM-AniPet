@@ -260,9 +260,13 @@ void MainWindow::setupTray()
 void MainWindow::startBackend()
 {
     QString ad = QCoreApplication::applicationDirPath();
-    QString bd = QDir::cleanPath(QDir(ad).filePath(QStringLiteral("../../agent/")));
-    QString mp = bd+"/main.py";
-    if (!QFile::exists(mp)) { bd = QDir::cleanPath(QDir(ad).filePath(QStringLiteral("../../backend/"))); mp = bd+"/main.py"; }
+    // 优先查找 backend/server.py（新架构），回退到 agent/main.py（旧架构）
+    QString bd = QDir::cleanPath(QDir(ad).filePath(QStringLiteral("../../backend/")));
+    QString mp = bd+"/server.py";
+    if (!QFile::exists(mp)) {
+        bd = QDir::cleanPath(QDir(ad).filePath(QStringLiteral("../../agent/")));
+        mp = bd+"/main.py";
+    }
 
     BackendClient::instance()->setBaseUrl(QStringLiteral("http://127.0.0.1:51910"));
     m_voiceManager.setBaseUrl(QStringLiteral("http://127.0.0.1:51910"));
@@ -270,7 +274,7 @@ void MainWindow::startBackend()
 
     if (QFile::exists(mp)) {
         m_backend.setProgram(QStringLiteral("python"));
-        m_backend.setArguments({QStringLiteral("main.py")});
+        m_backend.setArguments({QFileInfo(mp).fileName()});  // server.py 或 main.py
         m_backend.setWorkingDirectory(bd);
         m_backend.start();
     }

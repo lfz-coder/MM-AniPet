@@ -298,18 +298,20 @@ void ChatWindow::setPetName(const QString &n) { m_petName = n; }
 void ChatWindow::closeEvent(QCloseEvent *e) { e->ignore(); hide(); }
 void ChatWindow::keyPressEvent(QKeyEvent *e)
 {
-    if (e->key() == Qt::Key_Escape) hide();
-    else QWidget::keyPressEvent(e);
+    // 嵌入模式：Escape 交给父级 ControlPanel 处理
+    if (e->key() == Qt::Key_Escape) {
+        if (parentWidget() && parentWidget()->parentWidget())
+            parentWidget()->parentWidget()->hide();
+        return;
+    }
+    QWidget::keyPressEvent(e);
 }
 void ChatWindow::mousePressEvent(QMouseEvent *e)
 {
-    if (e->button() == Qt::LeftButton && e->pos().y() < 28)
-        m_dragPos = e->globalPosition().toPoint() - frameGeometry().topLeft();
+    // 嵌入模式：不再拖拽（由 ControlPanel 标题栏负责）
     QWidget::mousePressEvent(e);
 }
 void ChatWindow::mouseMoveEvent(QMouseEvent *e)
 {
-    if (!m_dragPos.isNull() && (e->buttons() & Qt::LeftButton))
-        move(e->globalPosition().toPoint() - m_dragPos);
     QWidget::mouseMoveEvent(e);
 }

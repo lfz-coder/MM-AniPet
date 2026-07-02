@@ -328,19 +328,15 @@ void KnowledgeWindow::showStatus(const QString &msg, const QString &color) {
             .arg(color, msg.toHtmlEscaped()));
 }
 
-// ── 事件 ──────────────────────────────────────────────────────
+// ── 事件（嵌入模式：Escape 和拖拽由父级 ControlPanel 接管）───
 void KnowledgeWindow::closeEvent(QCloseEvent *e) { e->ignore(); hide(); }
 void KnowledgeWindow::keyPressEvent(QKeyEvent *e) {
-    if (e->key() == Qt::Key_Escape) { hide(); return; }
+    if (e->key() == Qt::Key_Escape) {
+        if (parentWidget() && parentWidget()->parentWidget())
+            parentWidget()->parentWidget()->hide();
+        return;
+    }
     QWidget::keyPressEvent(e);
 }
-void KnowledgeWindow::mousePressEvent(QMouseEvent *e) {
-    if (e->button() == Qt::LeftButton && e->pos().y() < 40)
-        m_dragPos = e->globalPosition().toPoint() - frameGeometry().topLeft();
-    QWidget::mousePressEvent(e);
-}
-void KnowledgeWindow::mouseMoveEvent(QMouseEvent *e) {
-    if (!m_dragPos.isNull() && (e->buttons() & Qt::LeftButton))
-        move(e->globalPosition().toPoint() - m_dragPos);
-    QWidget::mouseMoveEvent(e);
-}
+void KnowledgeWindow::mousePressEvent(QMouseEvent *e) { QWidget::mousePressEvent(e); }
+void KnowledgeWindow::mouseMoveEvent(QMouseEvent *e) { QWidget::mouseMoveEvent(e); }

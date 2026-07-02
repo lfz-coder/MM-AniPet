@@ -1,101 +1,164 @@
 /**
- * @file    ControlPanel.cpp — 统一控制面板（Cream Latte 风格，带淡入动画）
+ * @file    ControlPanel.cpp — 横向边栏控制面板（纯色，可拖拽标题栏）
  */
 #include "ControlPanel.h"
 #include "ThemeConstants.h"
 #include <QCloseEvent>
-#include <QGraphicsOpacityEffect>
 #include <QHBoxLayout>
 #include <QKeyEvent>
-#include <QPainterPath>
-#include <QPropertyAnimation>
+#include <QMouseEvent>
 #include <QVBoxLayout>
 
 ControlPanel::ControlPanel(QWidget *parent)
     : QWidget(parent, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Window)
 {
     setAttribute(Qt::WA_DeleteOnClose, false);
-    setAttribute(Qt::WA_TranslucentBackground);
-    resize(520, 620);
-    setMinimumSize(420, 480);
+    // 纯色实底窗口，不使用透明和圆角遮罩
+    resize(680, 560);
+    setMinimumSize(560, 420);
     setWindowTitle(QStringLiteral("小咪"));
-
-    // 圆角窗口遮罩
-    QPainterPath path;
-    path.addRoundedRect(rect(), Theme::kRadiusXl, Theme::kRadiusXl);
-    setMask(path.toFillPolygon().toPolygon());
-
-    // 淡入淡出效果
-    m_opacityEffect.setOpacity(1.0);
-    setGraphicsEffect(&m_opacityEffect);
-    m_fadeAnim.setTargetObject(&m_opacityEffect);
-    m_fadeAnim.setPropertyName("opacity");
-    m_fadeAnim.setDuration(Theme::kAnimFadeIn);
-    m_fadeAnim.setEasingCurve(QEasingCurve::OutCubic);
+    setStyleSheet(QStringLiteral("background:%1;").arg(Theme::kBgPrimary));
 
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
     outer->setSpacing(0);
 
-    // Tab 标签栏 — Cream Latte 风格
-    m_tabs.setStyleSheet(
+    // ═══════════════════════════════════════════════════════════
+    // 标题栏（拖拽手柄）
+    // ═══════════════════════════════════════════════════════════
+    m_titleBar.setFixedHeight(38);
+    m_titleBar.setStyleSheet(
+        QStringLiteral("background:%1;border-bottom:1px solid %2;")
+        .arg(Theme::kBgPrimary, Theme::kBorder));
+    auto *titleRow = new QHBoxLayout(&m_titleBar);
+    titleRow->setContentsMargins(14, 0, 8, 0);
+    m_titleLabel.setText(QStringLiteral("小咪 · 控制面板"));
+    m_titleLabel.setStyleSheet(
+        QStringLiteral("QLabel{font-size:%1px;font-weight:bold;color:%2;background:transparent;}")
+        .arg(QString::number(Theme::kFontH2), Theme::kAccent));
+    titleRow->addWidget(&m_titleLabel);
+    titleRow->addStretch();
+    m_closeBtn.setText(QStringLiteral("✕"));
+    m_closeBtn.setFixedSize(28, 28);
+    m_closeBtn.setCursor(Qt::PointingHandCursor);
+    m_closeBtn.setStyleSheet(
+        QStringLiteral("QPushButton{background:transparent;border:none;font-size:16px;color:%1;}"
+                       "QPushButton:hover{background:%2;border-radius:%3px;color:%4;}")
+        .arg(Theme::kTextMuted, Theme::kBgHover,
+             QString::number(Theme::kRadiusSm), Theme::kAccent));
+    connect(&m_closeBtn, &QPushButton::clicked, this, &QWidget::hide);
+    titleRow->addWidget(&m_closeBtn);
+    outer->addWidget(&m_titleBar);
+
+    // ═══════════════════════════════════════════════════════════
+    // Body: 左边栏 + 右侧内容区
+    // ═══════════════════════════════════════════════════════════
+    auto *body = new QHBoxLayout;
+    body->setContentsMargins(0, 0, 0, 0);
+    body->setSpacing(0);
+
+    // ── 左侧导航栏 ──────────────────────────────────────────
+    m_sidebar.setFixedWidth(72);
+    m_sidebar.setStyleSheet(
+        QStringLiteral("background:%1;border-right:1px solid %2;")
+        .arg(Theme::kBgPrimary, Theme::kBorder));
+    auto *sideLayout = new QVBoxLayout(&m_sidebar);
+    sideLayout->setContentsMargins(8, 14, 8, 14);
+    sideLayout->setSpacing(6);
+
+    m_navBtns.clear();
+
+    auto *chatBtn = makeNavBtn(QStringLiteral("💬"), QStringLiteral("对话"));
+    auto *settingsBtn = makeNavBtn(QStringLiteral("⚙"), QStringLiteral("设置"));
+    auto *knowledgeBtn = makeNavBtn(QStringLiteral("📚"), QStringLiteral("知识"));
+
+    m_navBtns << chatBtn << settingsBtn << knowledgeBtn;
+
+    connect(chatBtn, &QPushButton::clicked, this, [this]() { switchPage(0); });
+    connect(settingsBtn, &QPushButton::clicked, this, [this]() { switchPage(1); });
+    connect(knowledgeBtn, &QPushButton::clicked, this, [this]() { switchPage(2); });
+
+    sideLayout->addWidget(chatBtn);
+    sideLayout->addWidget(settingsBtn);
+    sideLayout->addWidget(knowledgeBtn);
+    sideLayout->addStretch();
+
+    body->addWidget(&m_sidebar);
+
+    // ── 右侧内容区（QStackedWidget 切换）────────────────────
+    m_stack.addWidget(&m_chat);      // 0
+    m_stack.addWidget(&m_settings);   // 1
+    m_stack.addWidget(&m_knowledge);  // 2
+    m_stack.setStyleSheet(QStringLiteral("background:transparent;"));
+    body->addWidget(&m_stack, 1);
+
+    outer->addLayout(body, 1);
+
+    // 默认选中对话
+    switchPage(0);
+}
+
+// ── 创建导航按钮 ──────────────────────────────────────────────
+QPushButton *ControlPanel::makeNavBtn(const QString &icon, const QString &label)
+{
+    auto *btn = new QPushButton(icon + QStringLiteral("\n") + label, &m_sidebar);
+    btn->setFixedSize(58, 54);
+    btn->setCursor(Qt::PointingHandCursor);
+    btn->setCheckable(true);
+    btn->setStyleSheet(
         QStringLiteral(
-            "QTabWidget::pane{border:none;background:%1;"
-            "border-bottom-left-radius:%2px;border-bottom-right-radius:%2px;}"
-            "QTabBar::tab{"
-            "padding:10px 22px;font-size:%3px;color:%4;"
-            "background:transparent;border:none;margin-right:1px;"
-            "}"
-            "QTabBar::tab:selected{color:%5;background:%6;"
-            "border-bottom:2px solid %5;font-weight:bold;}"
-            "QTabBar::tab:hover{color:%5;background:%7;}"
-        ).arg(Theme::kBgPrimary,
-              QString::number(Theme::kRadiusXl))
-         .arg(Theme::kFontBody)
-         .arg(Theme::kTextMuted)
-         .arg(Theme::kAccent)
-         .arg(Theme::kBgPrimary)
-         .arg(Theme::kAccentSoft));
-    m_tabs.addTab(&m_chat, QStringLiteral("💬 对话"));
-    m_tabs.addTab(&m_settings, QStringLiteral("⚙ 设置"));
-    m_tabs.addTab(&m_knowledge, QStringLiteral("📚 知识库"));
-    outer->addWidget(&m_tabs);
+            "QPushButton{background:transparent;border:none;border-radius:%1px;"
+            "font-size:%2px;color:%3;padding:4px;}"
+            "QPushButton:hover{background:%4;}"
+            "QPushButton:checked{background:%5;color:%6;font-weight:bold;}"
+        ).arg(QString::number(Theme::kRadiusMd),
+              QString::number(Theme::kFontCaption),
+              Theme::kTextMuted,
+              Theme::kBgHover,
+              Theme::kAccentSoft,
+              Theme::kAccent));
+    return btn;
+}
+
+// ── 页面切换 ──────────────────────────────────────────────────
+void ControlPanel::switchPage(int index)
+{
+    m_currentIndex = index;
+    m_stack.setCurrentIndex(index);
+    highlightButton(index);
+}
+
+void ControlPanel::highlightButton(int index)
+{
+    for (int i = 0; i < m_navBtns.size(); ++i)
+        m_navBtns[i]->setChecked(i == index);
 }
 
 void ControlPanel::showTab(int index)
 {
-    m_tabs.setCurrentIndex(index);
-    // 每次显示面板时播放淡入动画
-    if (!isVisible()) {
-        show();
-        m_opacityEffect.setOpacity(0.0);
-        m_fadeAnim.stop();
-        m_fadeAnim.setStartValue(0.0);
-        m_fadeAnim.setEndValue(1.0);
-        m_fadeAnim.setDuration(Theme::kAnimFadeIn);
-        m_fadeAnim.setEasingCurve(QEasingCurve::OutCubic);
-        m_fadeAnim.start();
-    }
+    switchPage(index);
+    if (!isVisible()) show();
 }
 
-void ControlPanel::closeEvent(QCloseEvent *e)
-{
-    e->ignore();
-    // 淡出后隐藏
-    m_fadeAnim.stop();
-    m_fadeAnim.setStartValue(m_opacityEffect.opacity());
-    m_fadeAnim.setEndValue(0.0);
-    m_fadeAnim.setDuration(Theme::kAnimFadeOut);
-    m_fadeAnim.setEasingCurve(QEasingCurve::InCubic);
-    connect(&m_fadeAnim, &QPropertyAnimation::finished, this, &QWidget::hide);
-    m_fadeAnim.start();
-}
-
+// ── 窗口事件 ──────────────────────────────────────────────────
+void ControlPanel::closeEvent(QCloseEvent *e) { e->ignore(); hide(); }
 void ControlPanel::keyPressEvent(QKeyEvent *e)
 {
-    if (e->key() == Qt::Key_Escape) {
-        closeEvent(nullptr);  // 触发淡出
-        return;
-    }
+    if (e->key() == Qt::Key_Escape) { hide(); return; }
     QWidget::keyPressEvent(e);
+}
+
+void ControlPanel::mousePressEvent(QMouseEvent *e)
+{
+    // 仅标题栏区域可拖拽
+    if (e->button() == Qt::LeftButton && e->pos().y() < m_titleBar.height())
+        m_dragPos = e->globalPosition().toPoint() - frameGeometry().topLeft();
+    QWidget::mousePressEvent(e);
+}
+
+void ControlPanel::mouseMoveEvent(QMouseEvent *e)
+{
+    if (!m_dragPos.isNull() && (e->buttons() & Qt::LeftButton))
+        move(e->globalPosition().toPoint() - m_dragPos);
+    QWidget::mouseMoveEvent(e);
 }
