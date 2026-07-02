@@ -1,30 +1,12 @@
-/**
- * @file    ChatWindow.h
- * @brief   对话窗口 —— Markdown 渲染的 AI 聊天界面
- * @details
- * 提供与 AI 宠物的对话交互界面：
- * - 支持流式 Markdown 渲染（逐 token 更新）
- * - 无边框窗口，可拖拽移动
- * - Q&A 气泡样式（用户/AI 左右分侧）
- * @author  AniPet Team
- * @date    2025
- */
-
 #pragma once
 
 #include <QWidget>
 #include <QTextEdit>
 #include <QLineEdit>
-#include <QLabel>
 #include <QPushButton>
+#include <QLabel>
+#include <QGraphicsDropShadowEffect>
 
-/**
- * @class ChatWindow
- * @brief AI 对话聊天窗口
- *
- * 提供 Markdown 渲染的对话界面，支持流式输出、
- * 用户/AI 气泡分离、自定义滚动条样式。
- */
 class ChatWindow : public QWidget
 {
     Q_OBJECT
@@ -32,15 +14,20 @@ class ChatWindow : public QWidget
 public:
     explicit ChatWindow(QWidget *parent = nullptr);
 
-    /// 添加一条消息到对话日志（支持流式增量）
     void appendMessage(const QString &sender, const QString &text, bool isStreaming = false);
-    /// 结束当前流式消息
     void finishStreaming();
-    /// 设置宠物名称（用于气泡显示）
     void setPetName(const QString &name);
 
+    /// Agent 事件 → 插入聊天流（思考/工具调用/完成/错误）
+    void appendProgress(const QString &icon, const QString &text, const QString &color = "#aaa");
+    /// 审批请求 → 展开底部审批栏
+    void showApproval(const QString &approvalId, const QString &tool, const QString &params);
+    void clearApproval();
+
 signals:
-    void messageSent(const QString &message);  ///< 用户发送消息
+    void messageSent(const QString &message);
+    void approvalApproved(const QString &approvalId);
+    void approvalRejected(const QString &approvalId);
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -49,26 +36,28 @@ protected:
     void mouseMoveEvent(QMouseEvent *event) override;
 
 private:
-    /// 发送输入框内容
     void sendInput();
-    /// 插入一个对话气泡
     void insertBubble(const QString &sender, const QString &htmlContent);
 
-    // —— UI 组件 ————————————————————————————————————————————
-    QWidget m_titleBar;             ///< 标题栏
-    QLabel m_titleLabel;            ///< 标题文字
-    QPushButton m_closeBtn;         ///< 关闭按钮
-    QTextEdit m_chatLog;            ///< 对话日志区域
-    QLineEdit m_input;              ///< 消息输入框
-    QPushButton m_sendBtn;          ///< 发送按钮
+    QTextEdit m_chatLog;          // 对话区（含 Agent 进度）
+    QLineEdit m_input;
+    QPushButton m_sendBtn;
 
-    // —— 流式状态 ——————————————————————————————————————————
-    QString m_currentStream;        ///< 当前流式累积文本
-    bool m_streamingActive = false; ///< 是否正在流式输出
-    int m_streamAnchor = -1;        ///< 流式锚点（文档位置）
-    QString m_petName;              ///< 宠物名称
-    QString m_lastSender;           ///< 上一条消息的发送者（用于 Q&A 分隔）
+    // 审批栏
+    QWidget m_approvalBar;
+    QLabel m_approvalLabel;
+    QPushButton m_approveBtn;
+    QPushButton m_rejectBtn;
+    QString m_pendingApprovalId;
 
-    // —— 拖拽 ——————————————————————————————————————————————
-    QPoint m_dragPos;               ///< 窗口拖拽起始位置
+    // 流式状态
+    QString m_currentStream;
+    bool m_streamingActive = false;
+    int m_streamAnchor = -1;
+    QString m_petName;
+    QString m_lastSender;
+
+    QGraphicsDropShadowEffect *m_shadow;  ///< 对话区卡片阴影
+
+    QPoint m_dragPos;
 };

@@ -1,19 +1,6 @@
-/**
- * @file    ChatWindow.cpp
- * @brief   对话窗口 —— 实现
- * @details
- * 实现 Markdown 渲染的 AI 聊天窗口：
- * - 流式输出：逐 token 累积并在原位替换更新
- * - Q&A 分隔：发送者变更时自动插入分割线
- * - 气泡样式：用户/AI 左右分侧，不同配色
- * - 无边框窗口拖拽
- * @author  AniPet Team
- * @date    2025
- */
-
 #include "ChatWindow.h"
 #include "MarkdownParser.h"
-
+#include "ThemeConstants.h"
 #include <QBoxLayout>
 #include <QGraphicsDropShadowEffect>
 #include <QKeyEvent>
@@ -21,312 +8,308 @@
 #include <QScrollBar>
 #include <QTime>
 
-// ── 全局 CSS 样式常量 ——————————————————————————————————————————————
-static const char *kTitleBarBg = R"(
-    background: rgba(255,255,255,0.72); border-radius: 12px;
-)";
+// ── 本地 QSS 片段（引用 Theme token） ──────────────────────────
+static QString chatLogStyle() {
+    return QStringLiteral(
+        "QTextEdit{background:%1;border:1px solid %2;border-radius:%3px;"
+        "padding:8px;font-size:%4px;color:%5;}"
+        "QScrollBar:vertical{width:5px;background:transparent;border:none;margin:3px 0;}"
+        "QScrollBar::handle:vertical{background:%6;border-radius:3px;min-height:20px;}"
+        "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
+    ).arg(Theme::kBgCard, Theme::kBorder)
+     .arg(Theme::kRadiusLg)
+     .arg(Theme::kFontBody)
+     .arg(Theme::kTextPrimary, Theme::kTextMuted);
+}
 
-static const char *kTitleStyle = R"(
-    QLabel {
-        background: transparent;
-        font-size: 14px;
-        font-weight: bold;
-        color: #333;
-        padding: 4px 0;
-    }
-)";
+static QString inputStyle() {
+    return QStringLiteral(
+        "QLineEdit{background:%1;border:1px solid %2;border-radius:%3px;"
+        "padding:7px 12px;font-size:%4px;color:%5;}"
+        "QLineEdit:focus{border-color:%6;}"
+    ).arg(Theme::kBgCard, Theme::kBorder)
+     .arg(Theme::kRadiusPill)
+     .arg(Theme::kFontBody)
+     .arg(Theme::kTextPrimary, Theme::kAccent);
+}
 
-static const char *kCloseBtnStyle = R"(
-    QPushButton {
-        background: transparent; border: none;
-        font-size: 18px; color: #999; padding: 2px 6px;
-    }
-    QPushButton:hover { color: #E91E63; }
-)";
+static QString sendBtnStyle() {
+    return QStringLiteral(
+        "QPushButton{background:%1;color:white;border:none;"
+        "border-radius:%2px;padding:7px 16px;"
+        "font-size:%3px;font-weight:bold;}"
+        "QPushButton:hover{background:%4;}"
+    ).arg(Theme::kAccent)
+     .arg(Theme::kRadiusPill)
+     .arg(Theme::kFontBody)
+     .arg(Theme::kAccentHover);
+}
 
-static const char *kLogStyle = R"(
-    QTextEdit {
-        background: rgba(255, 255, 255, 0.82);
-        border: none; border-radius: 14px;
-        padding: 10px; font-size: 13px; color: #222;
-    }
-    QScrollBar:vertical {
-        width: 6px; background: transparent; border: none; margin: 4px 0;
-    }
-    QScrollBar::handle:vertical {
-        background: rgba(0,0,0,0.15); border-radius: 3px; min-height: 20px;
-    }
-    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-        height: 0px;
-    }
-    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-        background: none;
-    }
-)";
-
-static const char *kInputStyle = R"(
-    QLineEdit {
-        background: rgba(255, 255, 255, 0.88);
-        border: 1px solid #E0D6D2; border-radius: 18px;
-        padding: 8px 16px; font-size: 13px; color: #333;
-    }
-    QLineEdit:focus { border-color: #E91E63; }
-)";
-
-static const char *kSendBtnStyle = R"(
-    QPushButton {
-        background: #E91E63; color: white; border: none;
-        border-radius: 18px; padding: 8px 14px;
-        font-size: 14px; font-weight: bold;
-    }
-    QPushButton:hover { background: #D81B60; }
-    QPushButton:pressed { background: #C2185B; }
-)";
-
-// ── 构造函数 —————————————————————————————————————————————————————————
-ChatWindow::ChatWindow(QWidget *parent)
-    : QWidget(parent, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Window)
+ChatWindow::ChatWindow(QWidget *parent) : QWidget(parent)
 {
-    setAttribute(Qt::WA_TranslucentBackground);
-    setAttribute(Qt::WA_DeleteOnClose, false);
+    setStyleSheet(QStringLiteral("background:%1;").arg(Theme::kBgPrimary));
+    auto *lay = new QVBoxLayout(this);
+    lay->setContentsMargins(Theme::kSpacingSm, Theme::kSpacingSm,
+                            Theme::kSpacingSm, Theme::kSpacingSm - 2);
+    lay->setSpacing(Theme::kSpacingSm - 2);
 
-    setMinimumSize(360, 400);
-    resize(420, 560);
-    setWindowTitle(QStringLiteral("小咪 — 聊天"));
-
-    auto *frame = new QVBoxLayout(this);
-    frame->setContentsMargins(6, 6, 6, 6);
-    frame->setSpacing(4);
-
-    // —— 标题栏 ——————————————————————————————————————————————
-    m_titleBar.setFixedHeight(32);
-    auto *titleLayout = new QHBoxLayout(&m_titleBar);
-    titleLayout->setContentsMargins(12, 0, 4, 0);
-
-    m_titleLabel.setText(QStringLiteral("小咪 — 聊天"));
-    m_titleLabel.setStyleSheet(kTitleStyle);
-    titleLayout->addWidget(&m_titleLabel);
-    titleLayout->addStretch();
-
-    m_closeBtn.setText(QStringLiteral("✕"));
-    m_closeBtn.setStyleSheet(kCloseBtnStyle);
-    m_closeBtn.setFixedSize(28, 28);
-    connect(&m_closeBtn, &QPushButton::clicked, this, &QWidget::hide);
-    titleLayout->addWidget(&m_closeBtn);
-
-    m_titleBar.setStyleSheet(kTitleBarBg);
-    frame->addWidget(&m_titleBar);
-
-    // —— 对话日志区 ————————————————————————————————————————
+    // 对话区 + 阴影
     m_chatLog.setReadOnly(true);
-    m_chatLog.setStyleSheet(kLogStyle);
+    m_chatLog.setStyleSheet(chatLogStyle());
     m_chatLog.setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_chatLog.setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    frame->addWidget(&m_chatLog, 1);
 
-    // —— 输入行 ————————————————————————————————————————————
-    auto *inputRow = new QHBoxLayout;
-    inputRow->setSpacing(8);
+    m_shadow = new QGraphicsDropShadowEffect(this);
+    m_shadow->setBlurRadius(Theme::kShadow1Blur);
+    m_shadow->setOffset(0, Theme::kShadow1Offset);
+    m_shadow->setColor(QColor(0, 0, 0, Theme::kShadowAlpha));
+    m_chatLog.setGraphicsEffect(m_shadow);
 
-    m_input.setPlaceholderText(QStringLiteral("输入消息，Enter 发送…"));
-    m_input.setStyleSheet(kInputStyle);
-    m_input.setFixedHeight(36);
-    inputRow->addWidget(&m_input, 1);
+    lay->addWidget(&m_chatLog, 1);
 
-    m_sendBtn.setText(QStringLiteral("➤"));
-    m_sendBtn.setStyleSheet(kSendBtnStyle);
-    m_sendBtn.setFixedSize(36, 36);
+    // 审批栏
+    m_approvalBar.setContentsMargins(0, 0, 0, 0);
+    auto *ab = new QHBoxLayout(&m_approvalBar);
+    ab->setContentsMargins(0, 0, 0, 0);
+    m_approvalLabel.setStyleSheet(
+        QStringLiteral("background:%1;border-radius:%2px;padding:5px 10px;"
+                       "font-size:%3px;color:%4;")
+        .arg(Theme::kBgHover, QString::number(Theme::kRadiusSm))
+        .arg(Theme::kFontCaption)
+        .arg(Theme::kTextSecondary));
+    m_approvalLabel.setWordWrap(true);
+    m_approveBtn.setText(QStringLiteral("✓ 批准"));
+    m_approveBtn.setStyleSheet(
+        QStringLiteral("QPushButton{background:%1;color:white;border:none;"
+                       "border-radius:%2px;padding:5px 12px;font-size:%3px;font-weight:bold;}"
+                       "QPushButton:hover{background:#4CAF50;}")
+        .arg(Theme::kSuccess, QString::number(Theme::kRadiusSm))
+        .arg(Theme::kFontCaption));
+    m_approveBtn.setCursor(Qt::PointingHandCursor);
+    m_rejectBtn.setText(QStringLiteral("✗ 拒绝"));
+    m_rejectBtn.setStyleSheet(
+        QStringLiteral("QPushButton{background:%1;color:white;border:none;"
+                       "border-radius:%2px;padding:5px 12px;font-size:%3px;font-weight:bold;}"
+                       "QPushButton:hover{background:#D32F2F;}")
+        .arg(Theme::kDanger, QString::number(Theme::kRadiusSm))
+        .arg(Theme::kFontCaption));
+    m_rejectBtn.setCursor(Qt::PointingHandCursor);
+    ab->addWidget(&m_approvalLabel, 1);
+    ab->addWidget(&m_approveBtn);
+    ab->addWidget(&m_rejectBtn);
+    m_approvalBar.hide();
+    lay->addWidget(&m_approvalBar);
+
+    connect(&m_approveBtn, &QPushButton::clicked, this, [this]() {
+        emit approvalApproved(m_pendingApprovalId); clearApproval(); });
+    connect(&m_rejectBtn, &QPushButton::clicked, this, [this]() {
+        emit approvalRejected(m_pendingApprovalId); clearApproval(); });
+
+    // 输入行
+    auto *ir = new QHBoxLayout;
+    ir->setSpacing(Theme::kSpacingSm - 2);
+    m_input.setPlaceholderText(QStringLiteral("想说点什么…"));
+    m_input.setStyleSheet(inputStyle());
+    m_input.setFixedHeight(34);
+    ir->addWidget(&m_input, 1);
+    m_sendBtn.setText(QStringLiteral("发送"));
+    m_sendBtn.setStyleSheet(sendBtnStyle());
+    m_sendBtn.setCursor(Qt::PointingHandCursor);
     connect(&m_sendBtn, &QPushButton::clicked, this, &ChatWindow::sendInput);
-    inputRow->addWidget(&m_sendBtn);
-
-    frame->addLayout(inputRow);
+    ir->addWidget(&m_sendBtn);
+    lay->addLayout(ir);
 
     connect(&m_input, &QLineEdit::returnPressed, this, &ChatWindow::sendInput);
-
-    // —— 窗口阴影 ——————————————————————————————————————————
-    auto *shadow = new QGraphicsDropShadowEffect(this);
-    shadow->setBlurRadius(24);
-    shadow->setColor(QColor(0, 0, 0, 90));
-    shadow->setOffset(0, 6);
-    setGraphicsEffect(shadow);
 }
 
-// ── sendInput —— 发送用户输入 ————————————————————————————————————
-void ChatWindow::sendInput()
+void ChatWindow::appendProgress(const QString &icon, const QString &text,
+                                 const QString &color)
 {
-    const QString msg = m_input.text().trimmed();
-    if (msg.isEmpty()) return;
-
-    appendMessage(QStringLiteral("你"), msg);
-    emit messageSent(msg);
-    m_input.clear();
-}
-
-// ── appendMessage —— 添加消息（支持流式增量更新）—————————————————
-void ChatWindow::appendMessage(const QString &sender, const QString &text, bool isStreaming)
-{
-    bool isAI = (sender == m_petName || sender == QStringLiteral("小咪"));
-
-    // ── 流式模式：累积文本并在原位置替换 ——————————————————
-    if (isAI && isStreaming) {
-        m_currentStream += text;
-
-        QTextCursor cursor(m_chatLog.document());
-        cursor.beginEditBlock();
-
-        if (m_streamingActive && m_streamAnchor >= 0) {
-            // 回到流式锚点，删除之前累积的内容
-            cursor.setPosition(m_streamAnchor);
-            cursor.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
-            cursor.removeSelectedText();
-        } else {
-            // 锚定到文档末尾（用户问题气泡之后）
-            cursor.movePosition(QTextCursor::End);
-            m_streamAnchor = cursor.position();
-        }
-
-        m_streamingActive = true;
-
-        QString mdHtml = MarkdownParser::toHtml(m_currentStream);
-        insertBubble(sender, mdHtml);
-
-        cursor.endEditBlock();
-
-        QScrollBar *sb = m_chatLog.verticalScrollBar();
-        if (sb) sb->setValue(sb->maximum());
-        return;
-    }
-
-    // ── 普通消息 ——————————————————————————————————————————
-    // 发送者变更时插入 Q&A 分隔线
-    if (!m_lastSender.isEmpty() && m_lastSender != sender) {
-        QTextCursor cursor(m_chatLog.document());
-        cursor.movePosition(QTextCursor::End);
-        cursor.insertHtml(QStringLiteral(
-            "<div style='text-align:center;margin:8px 0 4px 0;'>"
-            "  <span style='display:inline-block;width:60%;height:1px;"
-            "        background:#E8DFDA;'></span>"
-            "</div>"));
-    }
-    m_lastSender = sender;
-
-    QString content;
-    if (isAI)
-        content = MarkdownParser::toHtml(text);
+    QString bg;
+    if (color == QStringLiteral("#aaa"))
+        bg = Theme::kBgPrimary;
+    else if (color == QStringLiteral("#ffc107"))
+        bg = Theme::kBgHover;
+    else if (color == QStringLiteral("#28a745"))
+        bg = QStringLiteral("#E8F5E9");
+    else if (color == QStringLiteral("#dc3545"))
+        bg = QStringLiteral("#FFEBEE");
+    else if (color == QStringLiteral("#e91e63"))
+        bg = Theme::kAccentSoft;
     else
-        content = text.toHtmlEscaped().replace(QStringLiteral("\n"), QStringLiteral("<br>"));
+        bg = Theme::kBgPrimary;
 
-    insertBubble(sender, content);
-
+    QTextCursor c(m_chatLog.document());
+    c.movePosition(QTextCursor::End);
+    c.insertHtml(QStringLiteral(
+        "<div style='margin:2px 0;padding:4px 10px;background:%1;"
+        "border-radius:%2px;font-size:%3px;color:%4;'>"
+        "<b>%5</b> %6</div>")
+        .arg(bg, QString::number(Theme::kRadiusSm))
+        .arg(Theme::kFontCaption)
+        .arg(Theme::kTextSecondary, icon, text.toHtmlEscaped()));
     QScrollBar *sb = m_chatLog.verticalScrollBar();
     if (sb) sb->setValue(sb->maximum());
 }
 
-// ── insertBubble —— 插入一个对话气泡 ——————————————————————————————
-void ChatWindow::insertBubble(const QString &sender, const QString &htmlContent)
+void ChatWindow::showApproval(const QString &id, const QString &tool,
+                               const QString &params)
 {
-    bool isAI = (sender == m_petName || sender == QStringLiteral("小咪"));
-
-    QString timeStr = QTime::currentTime().toString(QStringLiteral("HH:mm"));
-    QString senderLabel = isAI ? QStringLiteral("小咪") : QStringLiteral("你");
-    QString avatarBg = isAI ? QStringLiteral("#E91E63") : QStringLiteral("#1976D2");
-    QString bgColor = isAI ? QStringLiteral("#FCE4EC") : QStringLiteral("#E3F2FD");
-    QString textColor = isAI ? QStringLiteral("#333") : QStringLiteral("#1565C0");
-    QString align = isAI ? QStringLiteral("left") : QStringLiteral("right");
-    QString maxWidth = isAI ? QStringLiteral("82%") : QStringLiteral("72%");
-    QString margin = isAI
-        ? QStringLiteral("margin:3px 48px 3px 0;")
-        : QStringLiteral("margin:3px 0 3px 48px;");
-
-    QTextCursor cursor(m_chatLog.document());
-    cursor.movePosition(QTextCursor::End);
-
-    // 头像圆点 + 发送者标签 + 时间 + 气泡内容
-    cursor.insertHtml(QStringLiteral(
-        "<div style='%1'>"
-        "  <span style='display:inline-block;width:8px;height:8px;"
-        "        background:%2;border-radius:4px;vertical-align:middle;'></span>"
-        "  <span style='color:#888;font-size:10px;font-weight:bold;vertical-align:middle;'>"
-        "    &nbsp;%3</span>"
-        "  <span style='color:#bbb;font-size:9px;margin-left:6px;'>%4</span>"
-        "  <div style='display:inline-block;background:%5;border-radius:14px;"
-        "       padding:8px 12px;margin-top:2px;"
-        "       color:%6;font-size:13px;word-wrap:break-word;"
-        "       line-height:1.5;'>"
-        "    %7"
-        "  </div>"
-        "</div>")
-        .arg(margin,
-             avatarBg,
-             senderLabel,
-             timeStr,
-             bgColor,
-             textColor,
-             htmlContent));
+    m_pendingApprovalId = id;
+    m_approvalLabel.setText(
+        QStringLiteral("⚠ 需要批准: %1  %2").arg(tool, params.left(80)));
+    m_approvalBar.show();
+    appendProgress(QStringLiteral("⏳"),
+                   QStringLiteral("等待批准: %1").arg(tool),
+                   QStringLiteral("#ffc107"));
 }
 
-// ── finishStreaming —— 结束流式输出，替换为最终 Markdown 渲染 —————
+void ChatWindow::clearApproval()
+{
+    m_pendingApprovalId.clear();
+    m_approvalBar.hide();
+}
+
+void ChatWindow::sendInput()
+{
+    QString m = m_input.text().trimmed();
+    if (m.isEmpty()) return;
+    appendMessage(QStringLiteral("你"), m);
+    emit messageSent(m);
+    m_input.clear();
+}
+
+void ChatWindow::appendMessage(const QString &s, const QString &t, bool stream)
+{
+    bool ai = (s == m_petName || s == QStringLiteral("小咪"));
+    if (ai && stream) {
+        m_currentStream += t;
+        QTextCursor c(m_chatLog.document());
+        c.beginEditBlock();
+        if (m_streamingActive && m_streamAnchor >= 0) {
+            c.setPosition(m_streamAnchor);
+            c.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
+            c.removeSelectedText();
+        } else {
+            c.movePosition(QTextCursor::End);
+            m_streamAnchor = c.position();
+        }
+        m_streamingActive = true;
+        insertBubble(s, MarkdownParser::toHtml(m_currentStream));
+        c.endEditBlock();
+        QScrollBar *sb = m_chatLog.verticalScrollBar();
+        if (sb) sb->setValue(sb->maximum());
+        return;
+    }
+    if (!m_lastSender.isEmpty() && m_lastSender != s) {
+        QTextCursor c(m_chatLog.document());
+        c.movePosition(QTextCursor::End);
+        c.insertHtml(QStringLiteral(
+            "<div style='text-align:center;margin:4px 0 2px;'>"
+            "<span style='display:inline-block;width:50%%;height:1px;"
+            "background:%1;'></span></div>")
+            .arg(Theme::kBorder));
+    }
+    m_lastSender = s;
+    insertBubble(s, ai ? MarkdownParser::toHtml(t)
+                       : t.toHtmlEscaped().replace("\n", "<br>"));
+    QScrollBar *sb = m_chatLog.verticalScrollBar();
+    if (sb) sb->setValue(sb->maximum());
+}
+
+void ChatWindow::insertBubble(const QString &s, const QString &html)
+{
+    bool ai = (s == m_petName || s == QStringLiteral("小咪"));
+    QString tm = QTime::currentTime().toString("HH:mm");
+    QString lb = ai ? (m_petName.isEmpty() ? QStringLiteral("小咪") : m_petName)
+                    : QStringLiteral("你");
+    QTextCursor c(m_chatLog.document());
+    c.movePosition(QTextCursor::End);
+    if (ai) {
+        c.insertHtml(QStringLiteral(
+            "<div style='margin:2px 36px 2px 0;'>"
+            "<span style='display:inline-block;width:7px;height:7px;"
+            "background:%1;border-radius:4px;vertical-align:middle;'></span>"
+            "<span style='color:%2;font-size:%3px;font-weight:bold;"
+            "vertical-align:middle;'>&nbsp;%4</span>"
+            "<span style='color:%5;font-size:%6px;margin-left:4px;'>%7</span>"
+            "<div style='background:%8;border-radius:%9px;padding:6px 10px;"
+            "margin-top:2px;color:%10;font-size:%11px;line-height:1.5;'>%12</div>"
+            "</div>")
+            .arg(Theme::kAccent,
+                 Theme::kTextMuted,
+                 QString::number(Theme::kFontCaption),
+                 lb,
+                 Theme::kTextMuted,
+                 QString::number(Theme::kFontCaption - 2),
+                 tm,
+                 Theme::kAccentSoft,
+                 QString::number(Theme::kRadiusMd),
+                 Theme::kTextPrimary,
+                 QString::number(Theme::kFontBody),
+                 html));
+    } else {
+        c.insertHtml(QStringLiteral(
+            "<div style='margin:2px 0 2px 36px;'>"
+            "<span style='display:inline-block;width:7px;height:7px;"
+            "background:%1;border-radius:4px;vertical-align:middle;'></span>"
+            "<span style='color:%2;font-size:%3px;font-weight:bold;"
+            "vertical-align:middle;'>&nbsp;%4</span>"
+            "<span style='color:%5;font-size:%6px;margin-left:4px;'>%7</span>"
+            "<div style='background:%8;border-radius:%9px;padding:6px 10px;"
+            "margin-top:2px;color:%10;font-size:%11px;line-height:1.5;'>%12</div>"
+            "</div>")
+            .arg(Theme::kTextSecondary,
+                 Theme::kTextMuted,
+                 QString::number(Theme::kFontCaption),
+                 lb,
+                 Theme::kTextMuted,
+                 QString::number(Theme::kFontCaption - 2),
+                 tm,
+                 Theme::kBgHover,
+                 QString::number(Theme::kRadiusMd),
+                 Theme::kTextPrimary,
+                 QString::number(Theme::kFontBody),
+                 html));
+    }
+}
+
 void ChatWindow::finishStreaming()
 {
-    if (m_streamingActive) {
-        QString finalHtml = MarkdownParser::toHtml(m_currentStream);
-
-        QTextCursor cursor(m_chatLog.document());
-        cursor.beginEditBlock();
-
-        if (m_streamAnchor >= 0) {
-            cursor.setPosition(m_streamAnchor);
-            cursor.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
-            cursor.removeSelectedText();
-        }
-
-        insertBubble(m_petName.isEmpty() ? QStringLiteral("小咪") : m_petName, finalHtml);
-        cursor.endEditBlock();
+    if (!m_streamingActive) return;
+    QTextCursor c(m_chatLog.document());
+    c.beginEditBlock();
+    if (m_streamAnchor >= 0) {
+        c.setPosition(m_streamAnchor);
+        c.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
+        c.removeSelectedText();
     }
+    insertBubble(m_petName.isEmpty() ? QStringLiteral("小咪") : m_petName,
+                 MarkdownParser::toHtml(m_currentStream));
+    c.endEditBlock();
     m_currentStream.clear();
     m_streamingActive = false;
     m_streamAnchor = -1;
+    // FIX: reset m_lastSender so next message separator logic is correct
+    m_lastSender.clear();
 }
 
-void ChatWindow::setPetName(const QString &name)
+void ChatWindow::setPetName(const QString &n) { m_petName = n; }
+void ChatWindow::closeEvent(QCloseEvent *e) { e->ignore(); hide(); }
+void ChatWindow::keyPressEvent(QKeyEvent *e)
 {
-    m_petName = name;
+    if (e->key() == Qt::Key_Escape) hide();
+    else QWidget::keyPressEvent(e);
 }
-
-// ── 事件重载 ————————————————————————————————————————————————————————
-
-void ChatWindow::closeEvent(QCloseEvent *event)
+void ChatWindow::mousePressEvent(QMouseEvent *e)
 {
-    event->ignore();
-    hide();
+    if (e->button() == Qt::LeftButton && e->pos().y() < 28)
+        m_dragPos = e->globalPosition().toPoint() - frameGeometry().topLeft();
+    QWidget::mousePressEvent(e);
 }
-
-void ChatWindow::keyPressEvent(QKeyEvent *event)
+void ChatWindow::mouseMoveEvent(QMouseEvent *e)
 {
-    if (event->key() == Qt::Key_Escape) {
-        hide();
-        return;
-    }
-    QWidget::keyPressEvent(event);
-}
-
-void ChatWindow::mousePressEvent(QMouseEvent *event)
-{
-    // 标题栏区域可拖拽
-    if (event->button() == Qt::LeftButton) {
-        QPoint p = event->pos();
-        QRect titleRect = m_titleBar.geometry();
-        if (p.y() < titleRect.bottom() + 4) {
-            m_dragPos = event->globalPosition().toPoint() - frameGeometry().topLeft();
-        }
-    }
-    QWidget::mousePressEvent(event);
-}
-
-void ChatWindow::mouseMoveEvent(QMouseEvent *event)
-{
-    if (!m_dragPos.isNull() && (event->buttons() & Qt::LeftButton)) {
-        move(event->globalPosition().toPoint() - m_dragPos);
-    }
-    QWidget::mouseMoveEvent(event);
+    if (!m_dragPos.isNull() && (e->buttons() & Qt::LeftButton))
+        move(e->globalPosition().toPoint() - m_dragPos);
+    QWidget::mouseMoveEvent(e);
 }
