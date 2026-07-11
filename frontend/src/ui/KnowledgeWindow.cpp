@@ -2,7 +2,7 @@
  * @file    KnowledgeWindow.cpp — 知识库管理窗口（Cream Latte 风格）
  */
 #include "KnowledgeWindow.h"
-#include "ThemeConstants.h"
+#include "util/ThemeConstants.h"
 
 #include <QCloseEvent>
 #include <QFileDialog>
@@ -200,14 +200,6 @@ KnowledgeWindow::KnowledgeWindow(QWidget *parent)
 }
 
 // ── 方法 ──────────────────────────────────────────────────────
-void KnowledgeWindow::setBaseUrl(const QString &url)
-{
-    m_baseUrl = url;
-    // FIX: Use chop(1) instead of while loop
-    if (m_baseUrl.endsWith(QLatin1Char('/')))
-        m_baseUrl.chop(1);
-}
-
 void KnowledgeWindow::uploadFiles()
 {
     QStringList files = QFileDialog::getOpenFileNames(
@@ -237,65 +229,14 @@ void KnowledgeWindow::searchKnowledge()
 {
     QString query = m_searchInput.text().trimmed();
     if (query.isEmpty()) return;
-    showStatus(QStringLiteral("检索中…"), Theme::kWarning);
-
-    if (!m_baseUrl.isEmpty()) {
-        auto *nam = new QNetworkAccessManager(this);
-        QNetworkRequest req(QUrl(m_baseUrl + QStringLiteral("/api/knowledge/search")));
-        req.setHeader(QNetworkRequest::ContentTypeHeader,
-                      QStringLiteral("application/json"));
-        QJsonObject body; body[QStringLiteral("query")] = query;
-        auto *reply = nam->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
-        connect(reply, &QNetworkReply::finished, this, [=]() {
-            reply->deleteLater(); nam->deleteLater();
-            if (reply->error() == QNetworkReply::NoError) {
-                auto obj = QJsonDocument::fromJson(reply->readAll()).object();
-                QString r = obj.value(QStringLiteral("context")).toString(
-                    obj.value(QStringLiteral("results")).toString());
-                if (!r.isEmpty()) showSearchResults(r);
-                else showStatus(QStringLiteral("未找到相关内容"), Theme::kTextMuted);
-            } else {
-                showStatus(QStringLiteral("后端未连接"), Theme::kTextMuted);
-                emit chatCommandRequested(
-                    QStringLiteral("搜索知识库：%1").arg(query));
-            }
-        });
-    } else {
-        emit chatCommandRequested(QStringLiteral("搜索知识库：%1").arg(query));
-        showStatus(QStringLiteral("已发送到对话"), Theme::kTextMuted);
-    }
+    emit chatCommandRequested(QStringLiteral("搜索知识库：%1").arg(query));
+    showStatus(QStringLiteral("已发送到对话"), Theme::kTextMuted);
 }
 
 void KnowledgeWindow::refreshDocumentList()
 {
     m_docList.clear();
-    if (m_baseUrl.isEmpty()) {
-        showStatus(QStringLiteral("后端未连接"), Theme::kTextMuted);
-        return;
-    }
-    auto *nam = new QNetworkAccessManager(this);
-    auto *reply = nam->get(QNetworkRequest(
-        QUrl(m_baseUrl + QStringLiteral("/api/knowledge/documents"))));
-    connect(reply, &QNetworkReply::finished, this, [=]() {
-        reply->deleteLater(); nam->deleteLater();
-        if (reply->error() == QNetworkReply::NoError) {
-            auto arr = QJsonDocument::fromJson(reply->readAll()).object()
-                .value(QStringLiteral("documents")).toArray();
-            m_docList.clear();
-            for (const auto &d : arr) {
-                auto o = d.toObject();
-                m_docList.addItem(QStringLiteral("%1  [%2, %3块]")
-                    .arg(o.value(QStringLiteral("title")).toString(),
-                         o.value(QStringLiteral("type")).toString().toUpper())
-                    .arg(o.value(QStringLiteral("chunks")).toInt()));
-            }
-            showStatus(arr.size()
-                ? QStringLiteral("共 %1 个文档").arg(arr.size())
-                : QStringLiteral("知识库为空"), Theme::kTextMuted);
-        } else {
-            showStatus(QStringLiteral("获取失败"), Theme::kDanger);
-        }
-    });
+    showStatus(QStringLiteral("通过对话发送 /import 导入文档"), Theme::kTextMuted);
 }
 
 void KnowledgeWindow::addPendingFile(const QString &path) {

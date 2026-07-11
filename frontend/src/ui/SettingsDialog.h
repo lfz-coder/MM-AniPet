@@ -14,7 +14,7 @@
 #pragma once
 
 #include <QComboBox>
-#include <QDialog>
+#include <QWidget>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
@@ -22,7 +22,7 @@
 #include <QPushButton>
 #include <QSpinBox>
 #include <QStringList>
-#include "SpineRenderer.h"
+#include "pet/SpineRenderer.h"
 
 /**
  * @class SettingsDialog
@@ -31,7 +31,7 @@
  * 提供基本设置、Spine 模型选择、情绪动画映射的完整配置界面，
  * 修改后通过 settingsChanged 信号通知 MainWindow 和后端。
  */
-class SettingsDialog : public QDialog
+class SettingsDialog : public QWidget
 {
     Q_OBJECT
 
@@ -53,6 +53,9 @@ public:
 signals:
     /// 设置发生变更，携带全量或增量 JSON
     void settingsChanged(const QJsonObject &changes);
+    /// 用户通过文件选择器选中了 Spine 角色文件（atlas, json, png）
+    void spineFileSelected(const QString &atlas, const QString &json,
+                          const QString &png);
 
 private:
     /// 将情绪枚举转为 JSON key（如 Idle → "idle"）

@@ -123,8 +123,10 @@ def retrieve_tools(
     _lazy_init()
 
     if _TOOL_EMBEDDINGS is None or len(_TOOL_EMBEDDINGS) == 0:
-        # 工具向量化失败时的兜底：返回所有工具
-        return list(_TOOL_NAMES or [])
+        # 工具向量化失败时：只返回兜底工具，不回全量（违背"少即是多"原则）
+        if include_fallback:
+            return list(FALLBACK_TOOLS)
+        return []
 
     # 查询向量化
     query_embedding = _EMBEDDING_MODEL.encode(

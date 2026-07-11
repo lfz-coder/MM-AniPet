@@ -55,7 +55,7 @@ async def finalize_node(
         result_text = state["error"]
     else:
         # 若无 final_answer，使用兜底提示 —— 告知用户任务可能未完全完成
-        result_text = state.get("final_answer") or "达到最大轮次限制，任务可能未完全完成喵~"
+        result_text = state.get("final_answer") or "达到最大轮次限制，任务可能未完全完成。"
 
     # 将完整任务记录持久化到 LangGraph Store
     # 命名空间：(user_id, "tasks")，键为 task_id，支持按用户隔离和按任务 ID 查询

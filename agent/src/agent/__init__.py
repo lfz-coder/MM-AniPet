@@ -1,4 +1,4 @@
-"""AniPet 智能体 —— 猫耳桌面宠物 AI 助手。
+"""AniPet 智能体 —— 清雅伴宠桌面助手。
 
 架构（LangChain v1.0+ 标准模式）：
     - LangChain:  Agent 层 → create_agent(对话 + 工具编排 + 并发调度)

@@ -84,6 +84,10 @@ class RAGIngestState(TypedDict):
         chunks: 语义分块后的 Document 列表。
             每个 Document 代表一个独立的语义块，metadata 继承源文档信息
             并追加 chunk_index/page/heading_path/chunk_type 等字段。
+        embeddings: 预计算的稠密向量列表（list[list[float]]），
+            与 chunks 一一对应，由 embed_chunk_node 生成，
+            在 store_chunk_node 中用于 PG pgvector 持久化。
+            为空列表时表示未嵌入或嵌入失败。
         embedding_count: 已向量化的文本块数量。
             用于进度追踪和验证。
         stats: 摄入统计信息字典，包含：
@@ -99,6 +103,7 @@ class RAGIngestState(TypedDict):
     parsed_content: list[Document]
     preprocessed_docs: list[Document]
     chunks: list[Document]
+    embeddings: list[list[float]]
     embedding_count: int
     stats: dict
     done: bool

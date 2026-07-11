@@ -537,6 +537,19 @@ def get_definitions_by_category(category: str) -> list[ToolDefinition]:
     return [d for d in TOOL_DEFINITIONS if d.get("category") == category]
 
 
+def get_tool_risk_map() -> dict[str, str]:
+    """从 TOOL_DEFINITIONS 生成工具名 → 风险等级的映射。
+
+    替代 safety.py 中硬编码的 TOOL_RISK 表，确保风险等级的唯一真相源
+    是 TOOL_DEFINITIONS。新增工具只需在 TOOL_DEFINITIONS 中注册，
+    风险等级自动同步到所有下游消费者。
+
+    Returns:
+        dict[str, str]: 工具名 → 风险等级（"auto" / "confirm" / "blocked"）
+    """
+    return {d["name"]: d["risk"] for d in TOOL_DEFINITIONS if "name" in d and "risk" in d}
+
+
 def get_tool_descriptions_for_embedding() -> list[dict[str, str]]:
     """生成用于向量检索的工具文本表示。
 

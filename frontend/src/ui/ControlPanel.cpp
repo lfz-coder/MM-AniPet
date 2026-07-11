@@ -2,7 +2,7 @@
  * @file    ControlPanel.cpp — 横向边栏控制面板（纯色，可拖拽标题栏）
  */
 #include "ControlPanel.h"
-#include "ThemeConstants.h"
+#include "util/ThemeConstants.h"
 #include <QCloseEvent>
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -14,8 +14,8 @@ ControlPanel::ControlPanel(QWidget *parent)
 {
     setAttribute(Qt::WA_DeleteOnClose, false);
     // 纯色实底窗口，不使用透明和圆角遮罩
-    resize(680, 560);
-    setMinimumSize(560, 420);
+    resize(780, 620);
+    setMinimumSize(600, 480);
     setWindowTitle(QStringLiteral("小咪"));
     setStyleSheet(QStringLiteral("background:%1;").arg(Theme::kBgPrimary));
 

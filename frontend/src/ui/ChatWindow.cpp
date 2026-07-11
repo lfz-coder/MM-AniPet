@@ -1,14 +1,35 @@
 #include "ChatWindow.h"
-#include "MarkdownParser.h"
-#include "ThemeConstants.h"
+#include "util/MarkdownParser.h"
+#include "util/ThemeConstants.h"
 #include <QBoxLayout>
 #include <QGraphicsDropShadowEffect>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QScrollBar>
 #include <QTime>
+#include <QTimer>
 
-// ── 本地 QSS 片段（引用 Theme token） ──────────────────────────
+// ── 样式辅助 ——————————————————————————————————————————————————
+static QString thinkingPanelStyle() {
+    return QStringLiteral(
+        "QWidget#thinkingPanel{"
+        "background:%1;border:1px solid %2;border-radius:%3px;"
+        "}"
+    ).arg(QStringLiteral("#FFF8F0"), Theme::kAccent,
+          QString::number(Theme::kRadiusMd));
+}
+
+static QString thinkingLogStyle() {
+    return QStringLiteral(
+        "QTextEdit{background:transparent;border:none;"
+        "font-size:%1px;color:%2;padding:4px;}"
+        "QScrollBar:vertical{width:4px;background:transparent;border:none;}"
+        "QScrollBar::handle:vertical{background:%3;border-radius:2px;min-height:12px;}"
+        "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
+    ).arg(QString::number(Theme::kFontCaption))
+     .arg(Theme::kTextSecondary, Theme::kAccent);
+}
+
 static QString chatLogStyle() {
     return QStringLiteral(
         "QTextEdit{background:%1;border:1px solid %2;border-radius:%3px;"
@@ -45,6 +66,7 @@ static QString sendBtnStyle() {
      .arg(Theme::kAccentHover);
 }
 
+// ── 构造函数 ——————————————————————————————————————————————————
 ChatWindow::ChatWindow(QWidget *parent) : QWidget(parent)
 {
     setStyleSheet(QStringLiteral("background:%1;").arg(Theme::kBgPrimary));
@@ -53,21 +75,81 @@ ChatWindow::ChatWindow(QWidget *parent) : QWidget(parent)
                             Theme::kSpacingSm, Theme::kSpacingSm - 2);
     lay->setSpacing(Theme::kSpacingSm - 2);
 
-    // 对话区 + 阴影
+    // ── 对话区 + 阴影 ──────────────────────────────────────
     m_chatLog.setReadOnly(true);
     m_chatLog.setStyleSheet(chatLogStyle());
     m_chatLog.setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_chatLog.setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-
     m_shadow = new QGraphicsDropShadowEffect(this);
     m_shadow->setBlurRadius(Theme::kShadow1Blur);
     m_shadow->setOffset(0, Theme::kShadow1Offset);
     m_shadow->setColor(QColor(0, 0, 0, Theme::kShadowAlpha));
     m_chatLog.setGraphicsEffect(m_shadow);
-
     lay->addWidget(&m_chatLog, 1);
 
-    // 审批栏
+    // ── 会话管理栏 ─────────────────────────────────────
+    m_convBar.setFixedHeight(30);
+    m_convBar.setStyleSheet(QStringLiteral("background:transparent;"));
+    auto *convRow = new QHBoxLayout(&m_convBar);
+    convRow->setContentsMargins(0, 0, 0, 0);
+    convRow->setSpacing(6);
+
+    m_convTitle.setText(QStringLiteral("新对话"));
+    m_convTitle.setStyleSheet(QStringLiteral(
+        "QLabel{font-size:%1px;color:%2;font-weight:bold;background:transparent;padding:2px 6px;}")
+        .arg(QString::number(Theme::kFontBody), Theme::kTextPrimary));
+    convRow->addWidget(&m_convTitle);
+
+    m_convCombo.setFixedWidth(100);
+    m_convCombo.setStyleSheet(QStringLiteral(
+        "QComboBox{font-size:%1px;background:%2;border:1px solid %3;border-radius:%4px;"
+        "padding:2px 6px;color:%5;}"
+        "QComboBox::drop-down{border:none;width:18px;}")
+        .arg(QString::number(Theme::kFontCaption), Theme::kBgCard,
+             Theme::kBorder, QString::number(Theme::kRadiusSm), Theme::kTextSecondary));
+    m_convCombo.setMaxVisibleItems(12);
+    connect(&m_convCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &ChatWindow::switchConversationRequested);
+    convRow->addWidget(&m_convCombo);
+
+    m_newConvBtn.setText(QStringLiteral("＋ 新对话"));
+    m_newConvBtn.setFixedHeight(24);
+    m_newConvBtn.setCursor(Qt::PointingHandCursor);
+    m_newConvBtn.setStyleSheet(QStringLiteral(
+        "QPushButton{background:%1;color:white;border:none;border-radius:%2px;"
+        "padding:2px 10px;font-size:%3px;font-weight:bold;}"
+        "QPushButton:hover{background:%4;}")
+        .arg(Theme::kAccent, QString::number(Theme::kRadiusPill),
+             QString::number(Theme::kFontCaption), Theme::kAccentHover));
+    connect(&m_newConvBtn, &QPushButton::clicked, this, &ChatWindow::newConversationRequested);
+    convRow->addWidget(&m_newConvBtn);
+
+    lay->addWidget(&m_convBar);
+
+    // ── 琥珀色思考面板 ────────────────────────────────────
+    m_thinkingPanel.setObjectName(QStringLiteral("thinkingPanel"));
+    m_thinkingPanel.setStyleSheet(thinkingPanelStyle());
+    auto *tl = new QVBoxLayout(&m_thinkingPanel);
+    tl->setContentsMargins(Theme::kSpacingSm, 4, Theme::kSpacingSm, 4);
+    tl->setSpacing(2);
+
+    m_thinkingTitle.setText(QStringLiteral("▎小咪的思考过程"));
+    m_thinkingTitle.setStyleSheet(QStringLiteral(
+        "QLabel{font-size:%1px;font-weight:bold;color:%2;background:transparent;padding:2px 4px;}")
+        .arg(QString::number(Theme::kFontCaption + 1), Theme::kAccent));
+    tl->addWidget(&m_thinkingTitle);
+
+    m_thinkingLog.setReadOnly(true);
+    m_thinkingLog.setStyleSheet(thinkingLogStyle());
+    m_thinkingLog.setFixedHeight(160);
+    m_thinkingLog.setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    m_thinkingLog.setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    tl->addWidget(&m_thinkingLog);
+
+    m_thinkingPanel.hide();
+    lay->addWidget(&m_thinkingPanel);
+
+    // ── 审批栏 ────────────────────────────────────────────
     m_approvalBar.setContentsMargins(0, 0, 0, 0);
     auto *ab = new QHBoxLayout(&m_approvalBar);
     ab->setContentsMargins(0, 0, 0, 0);
@@ -105,7 +187,7 @@ ChatWindow::ChatWindow(QWidget *parent) : QWidget(parent)
     connect(&m_rejectBtn, &QPushButton::clicked, this, [this]() {
         emit approvalRejected(m_pendingApprovalId); clearApproval(); });
 
-    // 输入行
+    // ── 输入行 ────────────────────────────────────────────
     auto *ir = new QHBoxLayout;
     ir->setSpacing(Theme::kSpacingSm - 2);
     m_input.setPlaceholderText(QStringLiteral("想说点什么…"));
@@ -122,36 +204,45 @@ ChatWindow::ChatWindow(QWidget *parent) : QWidget(parent)
     connect(&m_input, &QLineEdit::returnPressed, this, &ChatWindow::sendInput);
 }
 
-void ChatWindow::appendProgress(const QString &icon, const QString &text,
+// ── 思考面板方法 ──────────────────────────────────────────────
+void ChatWindow::appendThinking(const QString &icon, const QString &text,
                                  const QString &color)
 {
-    QString bg;
-    if (color == QStringLiteral("#aaa"))
-        bg = Theme::kBgPrimary;
-    else if (color == QStringLiteral("#ffc107"))
-        bg = Theme::kBgHover;
-    else if (color == QStringLiteral("#28a745"))
-        bg = QStringLiteral("#E8F5E9");
-    else if (color == QStringLiteral("#dc3545"))
-        bg = QStringLiteral("#FFEBEE");
-    else if (color == QStringLiteral("#e91e63"))
-        bg = Theme::kAccentSoft;
-    else
-        bg = Theme::kBgPrimary;
-
-    QTextCursor c(m_chatLog.document());
+    if (!m_thinkingVisible) {
+        m_thinkingLog.clear();
+        m_thinkingPanel.show();
+        m_thinkingVisible = true;
+    }
+    // 琥珀色渐变背景行
+    QTextCursor c(m_thinkingLog.document());
     c.movePosition(QTextCursor::End);
     c.insertHtml(QStringLiteral(
-        "<div style='margin:2px 0;padding:4px 10px;background:%1;"
-        "border-radius:%2px;font-size:%3px;color:%4;'>"
-        "<b>%5</b> %6</div>")
-        .arg(bg, QString::number(Theme::kRadiusSm))
-        .arg(Theme::kFontCaption)
-        .arg(Theme::kTextSecondary, icon, text.toHtmlEscaped()));
-    QScrollBar *sb = m_chatLog.verticalScrollBar();
+        "<div style='margin:1px 0;padding:3px 8px;"
+        "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 %1,stop:1 transparent);"
+        "border-left:2px solid %2;border-radius:2px;"
+        "font-size:%3px;color:%4;'>"
+        "<span style='color:%2;'>%5</span> %6</div>")
+        .arg(QStringLiteral("#FFF0E0"), color,
+             QString::number(Theme::kFontCaption - 1),
+             Theme::kTextSecondary, icon, text.toHtmlEscaped()));
+    QScrollBar *sb = m_thinkingLog.verticalScrollBar();
     if (sb) sb->setValue(sb->maximum());
 }
 
+void ChatWindow::finishThinking()
+{
+    if (m_thinkingVisible) {
+        QTextCursor c(m_thinkingLog.document());
+        c.movePosition(QTextCursor::End);
+        c.insertHtml(QStringLiteral(
+            "<div style='margin:2px 0;padding:2px 8px;color:%1;font-size:%2px;'>"
+            "✨ 思考完毕</div>")
+            .arg(Theme::kAccent, QString::number(Theme::kFontCaption)));
+        // 不再自动隐藏，保留本轮思考记录供查阅
+    }
+}
+
+// ── 审批 ——————————————————————————————————————————————————————
 void ChatWindow::showApproval(const QString &id, const QString &tool,
                                const QString &params)
 {
@@ -159,9 +250,9 @@ void ChatWindow::showApproval(const QString &id, const QString &tool,
     m_approvalLabel.setText(
         QStringLiteral("⚠ 需要批准: %1  %2").arg(tool, params.left(80)));
     m_approvalBar.show();
-    appendProgress(QStringLiteral("⏳"),
+    appendThinking(QStringLiteral("⏳"),
                    QStringLiteral("等待批准: %1").arg(tool),
-                   QStringLiteral("#ffc107"));
+                   Theme::kWarning);
 }
 
 void ChatWindow::clearApproval()
@@ -170,10 +261,15 @@ void ChatWindow::clearApproval()
     m_approvalBar.hide();
 }
 
+// ── 消息发送 ——————————————————————————————————————————————————
 void ChatWindow::sendInput()
 {
     QString m = m_input.text().trimmed();
     if (m.isEmpty()) return;
+    // 新一轮对话：清空上一轮的思考面板
+    m_thinkingLog.clear();
+    m_thinkingPanel.hide();
+    m_thinkingVisible = false;
     appendMessage(QStringLiteral("你"), m);
     emit messageSent(m);
     m_input.clear();
@@ -183,7 +279,10 @@ void ChatWindow::appendMessage(const QString &s, const QString &t, bool stream)
 {
     bool ai = (s == m_petName || s == QStringLiteral("小咪"));
     if (ai && stream) {
-        m_currentStream += t;
+        // 流式 token：每次是完整累积文本，直接替换
+        m_currentStream = t;
+        // 思考面板保留不隐藏，等下一轮对话时清空
+
         QTextCursor c(m_chatLog.document());
         c.beginEditBlock();
         if (m_streamingActive && m_streamAnchor >= 0) {
@@ -237,17 +336,11 @@ void ChatWindow::insertBubble(const QString &s, const QString &html)
             "margin-top:2px;color:%10;font-size:%11px;line-height:1.5;'>%12</div>"
             "</div>")
             .arg(Theme::kAccent,
-                 Theme::kTextMuted,
-                 QString::number(Theme::kFontCaption),
+                 Theme::kTextMuted, QString::number(Theme::kFontCaption),
                  lb,
-                 Theme::kTextMuted,
-                 QString::number(Theme::kFontCaption - 2),
-                 tm,
-                 Theme::kAccentSoft,
-                 QString::number(Theme::kRadiusMd),
-                 Theme::kTextPrimary,
-                 QString::number(Theme::kFontBody),
-                 html));
+                 Theme::kTextMuted, QString::number(Theme::kFontCaption - 2), tm,
+                 Theme::kAccentSoft, QString::number(Theme::kRadiusMd),
+                 Theme::kTextPrimary, QString::number(Theme::kFontBody), html));
     } else {
         c.insertHtml(QStringLiteral(
             "<div style='margin:2px 0 2px 36px;'>"
@@ -260,17 +353,11 @@ void ChatWindow::insertBubble(const QString &s, const QString &html)
             "margin-top:2px;color:%10;font-size:%11px;line-height:1.5;'>%12</div>"
             "</div>")
             .arg(Theme::kTextSecondary,
-                 Theme::kTextMuted,
-                 QString::number(Theme::kFontCaption),
+                 Theme::kTextMuted, QString::number(Theme::kFontCaption),
                  lb,
-                 Theme::kTextMuted,
-                 QString::number(Theme::kFontCaption - 2),
-                 tm,
-                 Theme::kBgHover,
-                 QString::number(Theme::kRadiusMd),
-                 Theme::kTextPrimary,
-                 QString::number(Theme::kFontBody),
-                 html));
+                 Theme::kTextMuted, QString::number(Theme::kFontCaption - 2), tm,
+                 Theme::kBgHover, QString::number(Theme::kRadiusMd),
+                 Theme::kTextPrimary, QString::number(Theme::kFontBody), html));
     }
 }
 
@@ -290,15 +377,40 @@ void ChatWindow::finishStreaming()
     m_currentStream.clear();
     m_streamingActive = false;
     m_streamAnchor = -1;
-    // FIX: reset m_lastSender so next message separator logic is correct
     m_lastSender.clear();
 }
 
 void ChatWindow::setPetName(const QString &n) { m_petName = n; }
+
+void ChatWindow::clearChat()
+{
+    m_chatLog.clear();
+    m_thinkingLog.clear();
+    m_thinkingPanel.hide();
+    m_thinkingVisible = false;
+    m_currentStream.clear();
+    m_streamingActive = false;
+    m_streamAnchor = -1;
+    m_lastSender.clear();
+}
+
+void ChatWindow::setConversationList(const QStringList &titles, int currentIndex)
+{
+    m_convCombo.blockSignals(true);
+    m_convCombo.clear();
+    m_convCombo.addItems(titles);
+    if (currentIndex >= 0 && currentIndex < titles.size())
+        m_convCombo.setCurrentIndex(currentIndex);
+    m_convCombo.blockSignals(false);
+}
+
+void ChatWindow::setConversationTitle(const QString &title)
+{
+    m_convTitle.setText(title);
+}
 void ChatWindow::closeEvent(QCloseEvent *e) { e->ignore(); hide(); }
 void ChatWindow::keyPressEvent(QKeyEvent *e)
 {
-    // 嵌入模式：Escape 交给父级 ControlPanel 处理
     if (e->key() == Qt::Key_Escape) {
         if (parentWidget() && parentWidget()->parentWidget())
             parentWidget()->parentWidget()->hide();
@@ -306,12 +418,5 @@ void ChatWindow::keyPressEvent(QKeyEvent *e)
     }
     QWidget::keyPressEvent(e);
 }
-void ChatWindow::mousePressEvent(QMouseEvent *e)
-{
-    // 嵌入模式：不再拖拽（由 ControlPanel 标题栏负责）
-    QWidget::mousePressEvent(e);
-}
-void ChatWindow::mouseMoveEvent(QMouseEvent *e)
-{
-    QWidget::mouseMoveEvent(e);
-}
+void ChatWindow::mousePressEvent(QMouseEvent *e) { QWidget::mousePressEvent(e); }
+void ChatWindow::mouseMoveEvent(QMouseEvent *e)  { QWidget::mouseMoveEvent(e); }

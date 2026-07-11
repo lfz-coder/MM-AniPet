@@ -66,7 +66,7 @@ async def web_search(query: str) -> str:
         return f"❌ 搜索失败: {e}"
 
     if not results:
-        return "🔍 未找到搜索结果，试试换个关键词喵~"
+        return "未找到搜索结果，试试换个关键词。"
 
     lines = []
     for i, r in enumerate(results, 1):

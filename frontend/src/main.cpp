@@ -10,7 +10,7 @@
  */
 
 #include <QApplication>
-#include "MainWindow.h"
+#include "app/MainWindow.h"
 
 int main(int argc, char *argv[])
 {

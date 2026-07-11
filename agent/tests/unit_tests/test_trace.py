@@ -168,7 +168,7 @@ class TestAgentTraceMiddleware:
         runtime = MagicMock()
         runtime.context = {"user_id": user_id, "pet_name": "小麦"}
         configurable = {"thread_id": thread_id}
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": configurable}
             yield runtime
 
@@ -180,7 +180,7 @@ class TestAgentTraceMiddleware:
         """session_key 格式为 'user_id:thread_id'。"""
         runtime = MagicMock()
         runtime.context = {"user_id": "alice"}
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "abc123"}}
             key = middleware._make_session_key(runtime)
         assert key == "alice:abc123"
@@ -204,7 +204,7 @@ class TestAgentTraceMiddleware:
         }
         runtime = MagicMock()
         runtime.context = {"user_id": "u1"}
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             result = await middleware.abefore_model(state, runtime)
         assert result is not None
@@ -222,7 +222,7 @@ class TestAgentTraceMiddleware:
         }
         runtime = MagicMock()
         runtime.context = {"user_id": "u1"}
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             result = await middleware.abefore_model(state, runtime)
         assert result is not None
@@ -244,7 +244,7 @@ class TestAgentTraceMiddleware:
         }
         runtime = MagicMock()
         runtime.context = {"user_id": "u1"}
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             result = await middleware.abefore_model(state, runtime)
         assert result is not None
@@ -263,7 +263,7 @@ class TestAgentTraceMiddleware:
         }
         runtime = MagicMock()
         runtime.context = {"user_id": "u1"}
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             result = await middleware.abefore_model(state, runtime)
         assert result["_trace_turn_number"] == 8
@@ -274,7 +274,7 @@ class TestAgentTraceMiddleware:
         state = {"messages": []}
         runtime = MagicMock()
         runtime.context = {"user_id": "u1"}
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             result = await middleware.abefore_model(state, runtime)
         assert result["_trace_token_budget_remaining"] == MAX_TOKEN_BUDGET
@@ -302,7 +302,7 @@ class TestAgentTraceMiddleware:
 
         runtime = MagicMock()
         runtime.context = {"user_id": "u1"}
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             result = await middleware.aafter_model(state, runtime)
 
@@ -336,7 +336,7 @@ class TestAgentTraceMiddleware:
 
         runtime = MagicMock()
         runtime.context = {"user_id": "u1"}
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             result = await middleware.aafter_model(state, runtime)
 
@@ -359,7 +359,7 @@ class TestAgentTraceMiddleware:
 
         runtime = MagicMock()
         runtime.context = {"user_id": "u1"}
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             result = await middleware.aafter_model(state, runtime)
 
@@ -374,7 +374,7 @@ class TestAgentTraceMiddleware:
         }
         runtime = MagicMock()
         runtime.context = {"user_id": "u1"}
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             result = await middleware.aafter_model(state, runtime)
         assert result is None
@@ -395,7 +395,7 @@ class TestAgentTraceMiddleware:
 
         runtime = MagicMock()
         runtime.context = {"user_id": "u1"}
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             result = await middleware.aafter_model(state, runtime)
 
@@ -424,7 +424,7 @@ class TestAgentTraceMiddleware:
 
         runtime = MagicMock()
         runtime.context = {"user_id": "u1"}
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             result = await middleware.aafter_model(state, runtime)
 
@@ -469,7 +469,7 @@ class TestAgentTraceMiddleware:
 
         runtime = MagicMock()
         runtime.context = {"user_id": "u1"}
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             result = await middleware.aafter_model(state, runtime)
 
@@ -500,7 +500,7 @@ class TestAgentTraceMiddleware:
         tool_msg = ToolMessage(content="File contents here", tool_call_id="call_abc")
         handler = AsyncMock(return_value=tool_msg)
 
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             result = await middleware.awrap_tool_call(request, handler)
 
@@ -532,7 +532,7 @@ class TestAgentTraceMiddleware:
         )
         handler = AsyncMock(return_value=tool_msg)
 
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             result = await middleware.awrap_tool_call(request, handler)
 
@@ -556,7 +556,7 @@ class TestAgentTraceMiddleware:
         tool_msg = ToolMessage(content="ok", tool_call_id="call_long")
         handler = AsyncMock(return_value=tool_msg)
 
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             await middleware.awrap_tool_call(request, handler)
 
@@ -581,7 +581,7 @@ class TestAgentTraceMiddleware:
         tool_msg = ToolMessage(content=long_result, tool_call_id="call_large")
         handler = AsyncMock(return_value=tool_msg)
 
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             await middleware.awrap_tool_call(request, handler)
 
@@ -602,7 +602,7 @@ class TestAgentTraceMiddleware:
 
         handler = AsyncMock(side_effect=ValueError("something went wrong"))
 
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t1"}}
             with pytest.raises(ValueError, match="something went wrong"):
                 await middleware.awrap_tool_call(request, handler)
@@ -624,7 +624,7 @@ class TestAgentTraceMiddleware:
         request1.runtime.context = {"user_id": "user_a"}
         handler = AsyncMock(return_value=ToolMessage(content="ok", tool_call_id="c1"))
 
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t_a"}}
             await middleware.awrap_tool_call(request1, handler)
 
@@ -635,7 +635,7 @@ class TestAgentTraceMiddleware:
         request2.runtime.context = {"user_id": "user_b"}
         handler2 = AsyncMock(return_value=ToolMessage(content="ok", tool_call_id="c2"))
 
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t_b"}}
             await middleware.awrap_tool_call(request2, handler2)
 
@@ -658,7 +658,7 @@ class TestTraceIntegration:
         runtime = MagicMock()
         runtime.context = {"user_id": "alice"}
 
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t_full"}}
             session_key = "alice:t_full"
 
@@ -705,7 +705,7 @@ class TestTraceIntegration:
         runtime = MagicMock()
         runtime.context = {"user_id": "alice"}
 
-        with patch("src.agent.middleware.trace.get_config") as mock_config:
+        with patch("src.agent.common.session.get_config") as mock_config:
             mock_config.return_value = {"configurable": {"thread_id": "t_multi"}}
             session_key = "alice:t_multi"
 

@@ -95,9 +95,9 @@ from langchain_core.messages import AIMessage, ToolMessage, HumanMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
-from langgraph.config import get_config
 
 from src.agent.common.context import ContextSchema
+from src.agent.common.session import make_session_key
 from src.agent.state import AniPetState
 from src.agent.middleware.loop_defense import _classify_error
 
@@ -223,30 +223,8 @@ class AgentTraceMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
 
     @staticmethod
     def _make_session_key(runtime: Runtime[ContextSchema] | None) -> str:
-        """从 runtime 和当前 LangGraph 配置中提取会话标识符。
-
-        Args:
-            runtime: LangGraph 运行时上下文
-
-        Returns:
-            str: 格式为 "{user_id}:{thread_id}" 的会话键
-        """
-        user_id = "default"
-        if runtime is not None and runtime.context is not None:
-            ctx = runtime.context
-            if isinstance(ctx, dict):
-                user_id = ctx.get("user_id", "default")
-            elif hasattr(ctx, "user_id"):
-                user_id = getattr(ctx, "user_id", "default")
-
-        thread_id = "default"
-        try:
-            config = get_config()
-            thread_id = config.get("configurable", {}).get("thread_id", "default")
-        except Exception:
-            pass
-
-        return f"{user_id}:{thread_id}"
+        """从 runtime 和当前 LangGraph 配置中提取会话标识符（委托给公共工具函数）。"""
+        return make_session_key(runtime)
 
     # ==================================================================
     # before_model: 预算检查 + 轮次开始

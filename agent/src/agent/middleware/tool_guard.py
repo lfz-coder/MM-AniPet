@@ -1,9 +1,9 @@
 """工具参数校验中间件（ToolGuardMiddleware）—— Pydantic 二次校验。
 
 本模块是四层工具可靠性架构**第三层：执行护栏层**的核心组件之一，
-仅负责 Pydantic 参数校验。人机交互审批（HITL）已移至
-HumanInLoopMiddleware（hitl.py），在 after_model 阶段使用
-interrupt() + Command 正确实现。
+仅负责 Pydantic 参数校验。安全阻断和 HITL 审批由混合 HITL 架构处理：
+  - SafetyPreFilterMiddleware：blocked 前置阻断（路径黑名单、危险命令）
+  - 官方 HumanInTheLoopMiddleware：confirm 人机交互（approve/edit/reject）
 
 设计理念：
     模型输出了一串 JSON → 我们不能直接执行 → 必须做校验 → 拦截不合格参数
@@ -14,16 +14,12 @@ interrupt() + Command 正确实现。
     - 类型不对（如 int 传了 str）、缺少必填字段、枚举值不合法 → 直接拦截
     - 拦截后：返回详细错误信息给 LLM，让其修正参数后重试（衔接 Layer 4）
 
-不再负责的职责（已移至 HumanInLoopMiddleware）：
-    - ❌ 安全风险分类（auto/confirm/blocked）
-    - ❌ 人机交互确认
-    - ❌ pending_approval / approval_tool 状态管理
-
 钩子位置：
     awrap_tool_call: 在每个工具调用执行前做参数校验
 
-与 HumanInLoopMiddleware 的分工：
-    - HumanInLoopMiddleware（after_model）：安全分类 + HITL（interrupt）
+混合 HITL 架构分工：
+    - SafetyPreFilterMiddleware（after_model）：blocked 检测 → 注入 error ToolMessage
+    - 官方 HumanInTheLoopMiddleware（after_model）：confirm → interrupt()
     - ToolGuardMiddleware（wrap_tool_call）：Pydantic 参数校验
     - ErrorRecoveryMiddleware（wrap_tool_call）：执行错误回传 + 重试
 
@@ -196,9 +192,9 @@ class ToolGuardMiddleware(AgentMiddleware):
         3. 校验通过 → 调用 handler(request) 放行执行
         4. 工具执行异常 → 捕获并返回 ToolMessage 错误
 
-    不再负责（已移至 HumanInLoopMiddleware）：
-        - 安全风险分类 → HumanInLoopMiddleware（after_model + interrupt）
-        - 人机交互确认 → HumanInLoopMiddleware（after_model + interrupt）
+    不再负责（已移至混合 HITL 架构）：
+        - 安全阻断 → SafetyPreFilterMiddleware（after_model blocked 检测）
+        - 人机交互确认 → 官方 HumanInTheLoopMiddleware（after_model interrupt）
 
     拦截流程：
         1. 提取 tool / args → 防御 Null 检查

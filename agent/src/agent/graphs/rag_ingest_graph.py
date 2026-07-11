@@ -11,7 +11,13 @@ RAG 知识库的文档摄入流水线，将用户通过 /import 命令提交的�
 5. enrich（元数据增强）：五维元数据注入（结构/位置/相邻/关键词/文档上下文）
 6. validate（后置校验）：六维质量过滤（空/短/噪声/断裂/重复/超长）→ 质量评分
 7. embed（向量嵌入）：使用嵌入模型将片段转换为稠密向量
-8. store（向量存储）：将向量和元数据写入 Redis + PostgreSQL 持久化存储
+8. store（向量存储）：PG pgvector 持久化 + Redis HNSW 热缓存双写
+
+冷热分层存储设计：
+- PostgreSQL pgvector：持久化稠密向量副本，作为数据安全层
+  Redis 宕机/重启/淘汰后向量不丢失，无需全量重建
+- Redis HNSW：热缓存热点 chunk 向量，提供毫秒级语义检索
+  失效后后台异步从 PG 重建，不阻塞用户检索
 
 图结构（线性流水线）：
     START → parse → preprocess → chunk → overlap → enrich → validate → embed → store → END
@@ -21,7 +27,7 @@ RAG 知识库的文档摄入流水线，将用户通过 /import 命令提交的�
 - 管道式架构：每阶段职责单一，可独立开关和替换
 - 语义分块：不是固定长度切分，而是在段落/章节边界处分割
 - 元数据丰富：为每个片段保留来源信息，支持引用和溯源
-- 持久化存储：Redis 持久化向量 + PostgreSQL 持久化元数据，知识库在重启后保留
+- 冷热分层存储：PG 持久化向量副本 + Redis 热缓存，兼顾数据安全与检索速度
 
 触发方式：
 - 用户输入以 /import <文件路径> 开头时，主图的 intent_router 将请求

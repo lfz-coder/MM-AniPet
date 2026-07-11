@@ -58,11 +58,16 @@ def search_knowledge_base(query: str) -> str:
 
         if not chunks:
             return (
-                "知识库中没有找到与「{}」相关的内容喵~ "
-                "可以试试换个说法，或者先用 /import 导入相关文档。").format(query.strip())
+                "知识库中没有找到与「{}」相关的内容。"
+                "不妨换一种问法，或先用 /import 导入相关文档。").format(query.strip())
 
-        # 阶段 2：Cross-Encoder 重排序，精选 top-8
-        reranked = rerank(query.strip(), chunks, top_k=8)
+        # 阶段 2：Cross-Encoder 动态阈值重排序
+        # score_threshold=0.5: 只保留分数 ≥ max×0.5 的chunk
+        # min_k=3 兜底，max_k=12 上限
+        reranked = rerank(
+            query.strip(), chunks,
+            top_k=8, max_k=12, min_k=3, score_threshold=0.5,
+        )
 
         # 阶段 3：去重 + 截断 + 来源标注，压缩为上下文字符串（最多 4000 tokens）
         context = compress_context(reranked)

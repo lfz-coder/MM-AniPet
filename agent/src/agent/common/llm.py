@@ -37,11 +37,14 @@ logger = logging.getLogger(__name__)
 
 # 全局 LLM 实例 —— 基于 DeepSeek Chat API 的大语言模型
 # 所有子图（chat、task、rag）均使用此同一实例
+# temperature 从集中配置读取（环境变量 ANIPET_LLM_TEMPERATURE 可覆盖，默认 0.3）
+from src.agent.config import config as _cfg
+
 model: BaseChatModel = ChatDeepSeek(
     model="deepseek-chat",
     api_key=os.getenv("DEEPSEEK_API_KEY"),
     base_url=os.getenv("DEEPSEEK_BASE_URL"),
-    temperature=0.0,  # 确定性输出，确保工具调用的一致性
+    temperature=_cfg.llm_temperature,  # 从集中配置读取，默认 0.3
 )
 
 # ---------------------------------------------------------------------------

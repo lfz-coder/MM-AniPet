@@ -2,7 +2,7 @@
  * @file    SettingsDialog.cpp — 设置对话框（Cream Latte 风格）
  */
 #include "SettingsDialog.h"
-#include "ThemeConstants.h"
+#include "util/ThemeConstants.h"
 
 #include <QDir>
 #include <QFile>

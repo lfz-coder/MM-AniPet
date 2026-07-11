@@ -5,6 +5,7 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QLabel>
+#include <QComboBox>
 #include <QGraphicsDropShadowEffect>
 
 class ChatWindow : public QWidget
@@ -17,17 +18,24 @@ public:
     void appendMessage(const QString &sender, const QString &text, bool isStreaming = false);
     void finishStreaming();
     void setPetName(const QString &name);
+    void clearChat();
 
-    /// Agent 事件 → 插入聊天流（思考/工具调用/完成/错误）
-    void appendProgress(const QString &icon, const QString &text, const QString &color = "#aaa");
-    /// 审批请求 → 展开底部审批栏
+    /// Agent 思考步骤
+    void appendThinking(const QString &icon, const QString &text, const QString &color = QStringLiteral("#FF8A65"));
+    void finishThinking();
     void showApproval(const QString &approvalId, const QString &tool, const QString &params);
     void clearApproval();
+
+    /// 会话管理
+    void setConversationList(const QStringList &titles, int currentIndex);
+    void setConversationTitle(const QString &title);
 
 signals:
     void messageSent(const QString &message);
     void approvalApproved(const QString &approvalId);
     void approvalRejected(const QString &approvalId);
+    void newConversationRequested();
+    void switchConversationRequested(int index);
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -39,7 +47,20 @@ private:
     void sendInput();
     void insertBubble(const QString &sender, const QString &htmlContent);
 
-    QTextEdit m_chatLog;          // 对话区（含 Agent 进度）
+    // ── 会话管理栏 ─────────────────────────────────
+    QWidget m_convBar;
+    QLabel m_convTitle;
+    QPushButton m_newConvBtn;
+    QComboBox m_convCombo;
+
+    QTextEdit m_chatLog;
+
+    // ── 琥珀色思考面板 ──────────────────────────────
+    QWidget m_thinkingPanel;
+    QLabel m_thinkingTitle;
+    QTextEdit m_thinkingLog;
+    bool m_thinkingVisible = false;
+
     QLineEdit m_input;
     QPushButton m_sendBtn;
 
@@ -57,7 +78,6 @@ private:
     QString m_petName;
     QString m_lastSender;
 
-    QGraphicsDropShadowEffect *m_shadow;  ///< 对话区卡片阴影
-
+    QGraphicsDropShadowEffect *m_shadow;
     QPoint m_dragPos;
 };

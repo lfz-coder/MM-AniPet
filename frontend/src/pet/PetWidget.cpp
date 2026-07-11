@@ -14,7 +14,7 @@
  */
 
 #include "PetWidget.h"
-#include "ThemeConstants.h"
+#include "util/ThemeConstants.h"
 
 #include <QPainter>
 #include <QMouseEvent>

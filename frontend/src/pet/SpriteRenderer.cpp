@@ -11,7 +11,7 @@
  */
 
 #include "SpriteRenderer.h"
-#include "ThemeConstants.h"
+#include "util/ThemeConstants.h"
 
 #include <QRadialGradient>
 #include <QPainterPath>

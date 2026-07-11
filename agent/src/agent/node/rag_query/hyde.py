@@ -17,12 +17,25 @@
   因为假设回答与真实文档在风格和长度上更接近，
   其向量嵌入也更靠近目标文档所在的向量区域，从而提升召回率。
 
-跳过策略（避免不必要的 LLM 调用）：
-  - 查询过长（>100字符）：本身已接近文档长度，不需要假设回答来桥接。
-  - 纯关键词查询（<20字符且无问号标记）：非自然语言问题，生成假设回答无意义。
-  - 上游节点出错：此时查询可能无效，跳过 HyDE 直接降级到普通检索。
+动态按需触发策略（减少不必要的 LLM 调用）：
+  ┌─────────────────────────────────────────────────────────────┐
+  │ 触发 HyDE（语义桥接收益大）：                                 │
+  │   - 短查询（<20字符）且非纯编码 → 语义信息不足，HyDE 桥接     │
+  │   - 纯关键词查询（无完整主谓结构）→ 需要扩展为文档风格文本    │
+  │                                                             │
+  │ 跳过 HyDE（直接检索更高效）：                                 │
+  │   - 长完整问句（≥20字符且有疑问结构）→ 语义已足够丰富         │
+  │   - 纯编码/编号查询（设备编号、订单号、纯数字）→ 精确匹配     │
+  │   - 上游节点出错 → 降级到普通检索                            │
+  └─────────────────────────────────────────────────────────────┘
+
+设计权衡：
+  优先减少 LLM 调用次数，仅在 HyDE 能明显提升召回率的场景触发。
+  长问句本身与文档的向量距离已经较近，HyDE 的边际收益低；
+  短关键词缺乏上下文，HyDE 可显著扩展语义覆盖面。
 """
 
+import re
 from typing import Any
 
 from langchain_core.messages import SystemMessage, HumanMessage
@@ -54,6 +67,100 @@ HYDE_PROMPT = """你是一个知识库助手。请根据下面的问题，生成
 假设回答："""
 
 
+# ---------------------------------------------------------------------------
+# 动态 HyDE 触发判断
+# ---------------------------------------------------------------------------
+
+# 纯编码/编号模式：设备编号、订单号、纯数字/字母编码
+# 示例：EQ-2024-001, 20240315001, SN12345678, A01-B02-C03
+_PURE_CODE_PATTERN = re.compile(
+    r"^[\d\s\-_/.:]+$"           # 纯数字/符号
+    r"|^[A-Za-z]+[\-_]\d+$"      # 字母-数字 编号
+    r"|^[\d]+[\-_][A-Za-z\d]+$"  # 数字-字母 编号
+    r"|^[A-Z]{2,}\d{4,}$"       # 大写字母前缀 + 数字后缀
+    r"|^\d{6,}$"                 # 纯长数字（6位以上）
+)
+
+# 完整疑问结构：包含疑问词且长度足够表达完整语义
+_QUESTION_MARKERS = ["什么", "如何", "怎么", "为什么", "哪里", "谁", "？", "?"]
+
+# 触发 HyDE 的最大查询长度（短查询收益最大）
+_HYDE_MAX_TRIGGER_LEN = 20
+
+# 跳过 HyDE 的最小完整问句长度（超过此长度且有疑问结构 → 语义已足够）
+_HYDE_SKIP_LONG_QUESTION_LEN = 20
+
+
+def _is_pure_code(query: str) -> bool:
+    """检测查询是否为纯编码/编号（设备ID、订单号等）。
+
+    纯编码查询适合直接精确匹配，HyDE 生成假设文档会引入噪声。
+
+    Args:
+        query: 用户查询文本。
+
+    Returns:
+        bool: 是否为纯编码模式。
+    """
+    stripped = query.strip()
+    if not stripped:
+        return False
+    return bool(_PURE_CODE_PATTERN.match(stripped))
+
+
+def _has_question_structure(query: str) -> bool:
+    """检测查询是否包含完整疑问结构（有疑问标记+足够长度）。
+
+    Args:
+        query: 用户查询文本。
+
+    Returns:
+        bool: 是否包含疑问结构。
+    """
+    return any(m in query for m in _QUESTION_MARKERS)
+
+
+def _should_hyde(query: str) -> bool:
+    """判断是否应为该查询触发 HyDE 假设文档生成。
+
+    决策逻辑（按优先级）：
+      1. 纯编码/编号 → 跳过（精确匹配更优，HyDE 引入噪声）
+      2. 长完整问句（≥20字符 + 疑问结构）→ 跳过（语义已足够丰富）
+      3. 短查询（<20字符）→ 触发（语义信息不足，HyDE 桥接收益大）
+      4. 中等长度无结构查询 → 触发（需要扩展语义覆盖）
+
+    Args:
+        query: 用户查询文本（已改写或原始）。
+
+    Returns:
+        bool: True 表示应触发 HyDE 生成。
+    """
+    if not query or not query.strip():
+        return False
+
+    # 规则 1：纯编码/编号 → 跳过
+    if _is_pure_code(query):
+        return False
+
+    # 规则 2：长完整问句（≥20字符 + 有疑问结构）→ 跳过
+    if len(query) >= _HYDE_SKIP_LONG_QUESTION_LEN and _has_question_structure(query):
+        return False
+
+    # 规则 3：短查询（<20字符）→ 触发 HyDE
+    # 短查询语义信息不足，向量与文档距离远，HyDE 桥接收益最大
+    if len(query) < _HYDE_MAX_TRIGGER_LEN:
+        return True
+
+    # 规则 4：中等长度查询（≥20字符，无完整疑问结构）→ 触发
+    # 偏关键词/短语风格，仍需要 HyDE 扩展语义
+    return True
+
+
+# ---------------------------------------------------------------------------
+# HyDE 节点主函数
+# ---------------------------------------------------------------------------
+
+
 async def hyde_node(
     state: RAGState,
     runtime: Runtime[ContextSchema],
@@ -61,31 +168,36 @@ async def hyde_node(
     """生成 HyDE 假设回答，用于桥接查询与文档的向量空间鸿沟。
 
     设计理由：
-      短查询（如"什么是RAG"）与文档之间的向量距离通常较远，
+      短查询（如"设备故障"）与文档之间的向量距离通常较远，
       直接检索容易遗漏相关文档。
       通过生成一段假设性回答插入检索流程，
       能够显著提升稠密检索对短查询和抽象问题的召回率，
       同时不影响稀疏检索的精确匹配能力。
 
+    动态触发策略：
+      仅对短查询/关键词查询触发 HyDE，
+      长完整问句和纯编码查询直接跳过，
+      大幅减少 LLM 调用次数，平衡效果与成本。
+
     参数：
       state (RAGState):
         当前 RAG 图状态，包含：
-          - \"rewritten_query\" (str, 优先): 经查询改写节点处理后的查询。
-          - \"query\" (str, 降级): 原始查询，当 rewritten_query 为空时使用。
+          - "rewritten_query" (str, 优先): 经查询改写节点处理后的查询。
+          - "query" (str, 降级): 原始查询，当 rewritten_query 为空时使用。
       runtime (Runtime[ContextSchema]):
         LangGraph 运行时，携带应用上下文配置。
 
     返回值：
       dict[str, Any]:
-        - \"hypothesis_answer\" (str): LLM 生成的假设性回答文本。
+        - "hypothesis_answer" (str): LLM 生成的假设性回答文本。
           HyDE 被跳过时返回空字符串。
           LLM 调用失败时也返回空字符串（HyDE 是可选的优化步骤）。
 
     分支条件与跳过逻辑：
       - query 为空 → 直接返回空假设回答。
-      - query > 100字符 → 跳过 HyDE（查询本身已接近文档长度）。
-      - query < 20字符且无问号标记 → 跳过 HyDE（纯关键词查询）。
-      - 其余情况 → 调用 LLM 生成假设回答。
+      - 纯编码/编号 → 跳过 HyDE（精确匹配更高效）。
+      - 长完整问句 → 跳过 HyDE（语义已足够丰富）。
+      - 短查询/关键词 → 触发 HyDE（语义桥接收益最大）。
     """
     # ----- 获取查询：优先使用改写后的查询，其次使用原始查询 -----
     query = state.get("rewritten_query") or state.get("query", "")
@@ -93,23 +205,8 @@ async def hyde_node(
     if not query:
         return {"hypothesis_answer": ""}
 
-    # ----- 跳过条件一：查询过长 -----
-    # 阈值选择理由：
-    #   100字符约等于一段中等长度的中文段落。
-    #   若用户查询本身已达此长度，其语义信息已足够丰富，
-    #   向量化后可直接定位到目标文档区域，无需 HyDE 桥接。
-    #   同时避免不必要的 LLM 调用，节省延迟和费用。
-    if len(query) > 100:
-        return {"hypothesis_answer": ""}
-
-    # ----- 跳过条件二：纯关键词查询（非自然语言问题） -----
-    # 阈值选择理由：
-    #   20字符约等于4-5个中文词。
-    #   如果查询短于此阈值且不包含任何疑问标记（什么/如何/怎么/为什么/哪里/谁/？/?），
-    #   则可判定为用户输入了关键词而非自然语言问句。
-    #   关键词查询已经适合直接检索，生成假设回答反而可能引入无关语义噪声。
-    question_markers = ["什么", "如何", "怎么", "为什么", "哪里", "谁", "？", "?"]
-    if len(query) < 20 and not any(m in query for m in question_markers):
+    # ----- 动态判断是否触发 HyDE -----
+    if not _should_hyde(query):
         return {"hypothesis_answer": ""}
 
     try:

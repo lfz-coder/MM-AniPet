@@ -1,0 +1,19 @@
+{
+  "pet_name": "小咪",
+  "spine_path": "E:\\GameResource\\Spine\\Resources",
+  "spine_character": "hongyan004_a",
+  "interval_min": 300,
+  "interval_max": 900,
+  "pet_moods": {
+    "idle": "start",
+    "excited": "start",
+    "happy": "start",
+    "hungry": "start",
+    "bored": "start",
+    "sad": "start",
+    "shy": "start",
+    "sleep": "start",
+    "surprised": "start",
+    "walk": "start"
+  }
+}

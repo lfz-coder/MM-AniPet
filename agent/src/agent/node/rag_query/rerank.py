@@ -4,28 +4,32 @@
   处于流水线的**第四阶段**（候选精排），位于混合检索之后、上下文压缩之前。
   对混合检索返回的15个候选文档块进行精细化重排序，
   使用 Cross-Encoder 模型逐一评估每个文档块与查询的深度语义相关性，
-  最终输出 top-8 个最相关的文档块供后续生成使用。
+  通过动态分数阈值策略自动确定最优返回数量。
 
 所属流水线阶段：
   RAG查询流水线 → [rewrite_query] → [hyde] → [retrieve] → [rerank] → [compress] → [generate_rag]
 
-核心算法——Cross-Encoder 精排 vs Bi-Encoder 初排：
-  - Bi-Encoder（双塔模型）：
-    将查询和文档分别独立编码为向量，通过向量内积/余弦相似度比较。
-    优势是速度快（文档向量可预计算），适合大规模初排/召回。
-    劣势是查询与文档之间没有交叉注意力，无法捕捉深层的词级交互。
-  - Cross-Encoder（交叉编码器）：
-    将 (查询, 文档) 拼接为一个输入序列，
-    通过 Transformer 模型进行全自注意力计算，直接输出相关性分数。
-    优势是精确度高，能捕捉复杂的语义匹配关系。
-    劣势是速度慢（无法预计算），适合在小规模候选集上精排。
+核心算法——Cross-Encoder 精排 + 动态分数阈值选择（v2）：
 
-  本节点使用的 BGE-Reranker-v2-m3 是 BAAI 发布的 Cross-Encoder 重排序模型，
-  在中文和英文文档重排序任务上均有出色表现。
+  Cross-Encoder vs Bi-Encoder：
+    - Bi-Encoder（双塔模型）：查询与文档独立编码，速度快，适合大规模初排。
+    - Cross-Encoder（交叉编码器）：(查询, 文档) 联合编码，精度高，适合小规模精排。
+
+  动态分数阈值策略（替代固定 top-k）：
+    1. Cross-Encoder 对所有候选打分
+    2. 计算动态阈值 = max_score × score_threshold（默认 0.5）
+    3. 选取所有分数 ≥ 阈值的 chunk
+    4. 兜底：通过数不足 min_k（3）时取 top min_k
+    5. 截断：通过数超过 max_k（12）时取 top max_k
+
+  优势：
+    - 高质量查询（多文档高度匹配）→ 自动返回更多结果，充分利用上下文窗口
+    - 低质量查询（仅个别文档相关）→ 自动过滤弱相关结果，减少噪音
+    - 避免固定 k 的两难：太小浪费窗口，太大引入噪音
 
 降级策略：
   当 Cross-Encoder 重排序失败时（如模型未加载、推理异常等），
-  回退为直接截取混合检索结果的前8个文档块。
+  回退为直接使用原始检索分数排序，取 min_k 作为兜底返回。
   虽然失去了精排带来的准确度提升，
   但保证了系统可用性（混合检索的初始排序本身已具有一定的相关性排序能力）。
 """
@@ -84,16 +88,26 @@ async def rerank_node(
         return {"reranked_chunks": []}
 
     try:
-        # ----- 调用 Cross-Encoder 重排序 -----
-        # rerank() 函数对每个 (query, chunk) 对进行联合编码并打分，
-        # 按 Cross-Encoder 分数降序排列，截取 top_k=8 返回。
-        reranked = rerank(query, chunks, top_k=8)
+        # ----- 调用 Cross-Encoder 动态阈值重排序 -----
+        # rerank() 使用动态分数阈值策略：
+        #   - score_threshold=0.5: 只保留分数 ≥ max_score×0.5 的 chunk
+        #   - min_k=3: 兜底最少返回 3 条
+        #   - max_k=12: 高质量查询最多返回 12 条
+        # 相比旧版固定 top_k=8，此策略自适应查询难度，
+        # 既允许优质查询获取更多上下文，也过滤劣质查询的噪音。
+        reranked = rerank(
+            query, chunks,
+            top_k=8,             # 保留向后兼容
+            max_k=12,            # 动态上限：高质量查询可返回更多
+            min_k=3,             # 兜底下限：保证最少返回量
+            score_threshold=0.5, # 分数比率阈值（50% of max）
+        )
         return {"reranked_chunks": reranked}
     except Exception as e:
-        # ----- 重排序失败降级：直接使用原始候选集的前8个 -----
+        # ----- 重排序失败降级：直接使用原始候选集的前 min_k 个 -----
         # 设计考量：
         #   混合检索（dense + sparse）本身返回的顺序已有一定的相关性排序能力。
-        #   在 Cross-Encoder 不可用时，按原始顺序截取前8个作为保守策略，
+        #   在 Cross-Encoder 不可用时，按原始顺序截取 min_k 个作为保守策略，
         #   确保下游节点能获得（虽然不是最精确的）候选文档。
         #   等效于退化为"不精排的 RAG 流水线"。
-        return {"reranked_chunks": chunks[:8], "error": str(e)}
+        return {"reranked_chunks": chunks[:3], "error": str(e)}

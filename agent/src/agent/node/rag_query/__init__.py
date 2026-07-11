@@ -6,7 +6,7 @@
     retrieve:       混合检索 —— HyDE 稠密 + 原始查询稀疏双路召回
     rerank:         重排序 —— Cross-Encoder 精确打分，top-15 → top-8
     compress:       压缩去重 —— 截断至 token 预算、添加来源标记
-    generate_rag:   生成回答 —— 基于检索结果以猫耳人设生成带引用回答
+    generate_rag:   生成回答 —— 基于检索结果以清雅人设生成带引用回答
 """
 
 from src.agent.node.rag_query.rewrite_query import rewrite_query_node

@@ -2,12 +2,18 @@
 存储节点 —— RAG 文档摄入流水线第八阶段（终点）。
 
 角色定位：
-    作为 RAG 文档摄入流水线的终点节点，负责将语义块（chunks）及
-    其元数据同时持久化到两个存储后端：
-      1. Redis —— 向量数据库，存储嵌入向量，支持语义相似度检索。
-         使用 Redis Stack 的 HNSW 索引，提供 < 1ms 的向量搜索延迟。
-      2. PostgreSQL —— 关系数据库，通过 tsvector/tsquery 全文搜索支持关键词检索，
-         同时存储文档元数据（标题、类型、哈希等）。
+    作为 RAG 文档摄入流水线的终点节点，负责将语义块（chunks）、
+    预计算嵌入向量（embeddings）及其元数据同时持久化到两个存储后端：
+      1. PostgreSQL —— 关系数据库，通过 pgvector 扩展持久化稠密向量副本
+         （数据安全层），同时通过 tsvector/tsquery 全文搜索支持关键词检索。
+      2. Redis —— 向量数据库，存储嵌入向量热缓存，使用 HNSW 索引提供
+         毫秒级语义检索。失效后可从 PG 后台异步重建。
+
+冷热分层设计：
+    PG（持久化，数据源）→ Redis（热缓存，加速层）
+    - PG embedding 列存储稠密向量（自适应维度）作为权威副本
+    - Redis 缓存热点 chunk 向量，宕机/重启/淘汰后可从 PG 重建
+    - 后台异步回填不阻塞用户检索
 
 流水线阶段：
     文档解析（Parse）→ 预处理去噪（Preprocess）→ 语义分块（Chunk）
@@ -15,7 +21,8 @@
     → 向量嵌入（Embed）→ Redis + PostgreSQL 双写存储（Store）
 
 输入：
-    - state.chunks: 语义块列表（list[dict]）。
+    - state.chunks: 语义块列表（list[Document]）。
+    - state.embeddings: 预计算嵌入向量（list[list[float]]），与 chunks 一一对应。
     - state.stats: 统计信息（含 file_path、title、file_hash 等元数据）。
     - state.doc_type: 文档类型标识（如 "pdf"、"markdown"）。
     - runtime: LangGraph Runtime，提供数据库连接等共享资源。
@@ -37,6 +44,40 @@ from src.agent.state.rag import RAGIngestState
 from src.agent.rag.store import store_document
 
 logger = logging.getLogger(__name__)
+
+# ── 重试配置 ──
+MAX_RETRIES = 3            # 最大重试次数
+RETRY_BASE_DELAY = 1.0     # 基础等待秒数（指数退避: 1s → 2s → 4s）
+
+
+def _is_retryable(error: Exception) -> bool:
+    """判断 store_document 抛出的异常是否可通过重试恢复。
+
+    瞬时错误（可重试）：
+      - "数据库瞬时错误（可重试）" — 连接中断、死锁、序列化失败等
+      - OSError / ConnectionError — 网络层错误
+
+    永久错误（不可重试）：
+      - "数据库写入失败（不可重试...）" — 约束冲突、类型错误等
+      - ValueError / TypeError — 参数错误
+    """
+    msg = str(error).lower()
+    # 可重试标记（store_document 内部已分类）
+    if "可重试" in str(error):
+        return True
+    # 网络层瞬时错误
+    if "connection" in msg or "timeout" in msg:
+        return True
+    if isinstance(error, (OSError, ConnectionError)):
+        return True
+    # 不可重试标记
+    if "不可重试" in str(error):
+        return False
+    # 参数/类型错误
+    if isinstance(error, (ValueError, TypeError)):
+        return False
+    # 默认保守：不重试未知错误
+    return False
 
 
 async def store_chunk_node(
@@ -83,6 +124,7 @@ async def store_chunk_node(
     # ---------- 提取必备数据 ----------
     chunks = state.get("chunks", [])
     stats = state.get("stats", {})
+    embeddings = state.get("embeddings", [])  # 由 embed_chunk_node 生成
 
     # 从 stats 中提取元数据（由 parse_doc_node 写入）
     file_path = stats.get("file_path", "")
@@ -97,38 +139,52 @@ async def store_chunk_node(
         # 缺少核心数据 → 无法执行存储，终止流水线
         return {"error": "No chunks or file path", "done": True}
 
-    logger.info(f"[store] 开始双写存储 {len(chunks)} 个语义块到 Redis + PostgreSQL...")
+    logger.info(
+        f"[store] 开始双写存储 {len(chunks)} 个语义块到 Redis + PostgreSQL "
+        f"(含 {len(embeddings)} 个预计算向量)..."
+    )
 
-    try:
-        # ---------- 执行双写持久化（线程池卸载）----------
-        # store_document 内部流程：
-        #   1. 通过 file_hash 检查文档是否已摄入（去重）。
-        #   2. 构建 LangChain Document 列表（文本 + 元数据）。
-        #   3. 在 Redis 中批量写入向量嵌入（内部自动调用 BGE-M3 编码）。
-        #   4. 在 PostgreSQL 中创建文档记录和 chunk 记录（tsvector 自动生成）。
-        #   5. PostgreSQL GIN 索引自动加速全文搜索。
-        # 返回 doc_id（文档唯一标识符）。
-        #
-        # store_document 使用同步 psycopg2 + redis 客户端，
-        # 通过 asyncio.to_thread 卸载到线程池，避免阻塞 ASGI 事件循环。
-        doc_id = await asyncio.to_thread(
-            store_document,
-            file_path=file_path,
-            file_type=file_type,
-            title=title,
-            file_hash=file_hash,
-            chunks=chunks,
-        )
+    # ── 带指数退避的重试循环 ──
+    last_error: Exception | None = None
 
-        # ---------- 将 doc_id 附加到统计信息 ----------
-        # doc_id 可用于后续的文档管理操作（删除、更新、检索过滤）
-        stats["doc_id"] = doc_id
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            # store_document 内部：
+            #   1. 通过 file_hash 检查文档是否已摄入（去重）
+            #   2. 将预计算向量写入 PG pgvector 列（持久化副本）
+            #   3. 将向量写入 Redis HNSW 索引（热缓存）
+            #   4. PostgreSQL GIN 索引自动加速全文搜索
+            #   事务安全：异常时自动 rollback，不会留下 aborted 脏事务
+            doc_id = await asyncio.to_thread(
+                store_document,
+                file_path=file_path,
+                file_type=file_type,
+                title=title,
+                file_hash=file_hash,
+                chunks=chunks,
+                embeddings=embeddings if embeddings else None,
+            )
 
-        # ---------- 返回终点标记 ----------
-        # done=True 告知 LangGraph 流水线已完成，无需继续调度
-        logger.info(f"[store] 存储完成: doc_id={doc_id}, chunks={len(chunks)}")
-        return {"stats": stats, "done": True}
-    except Exception as e:
-        # 存储异常降级：返回错误信息并终止流水线
-        # 注意：即使存储失败也设置 done=True，因为本节点是终点
-        return {"error": str(e), "done": True}
+            # 成功 → 跳出重试循环
+            stats["doc_id"] = doc_id
+            logger.info(f"[store] 存储完成: doc_id={doc_id}, chunks={len(chunks)}")
+            return {"stats": stats, "done": True}
+
+        except Exception as e:
+            last_error = e
+
+            if not _is_retryable(e) or attempt >= MAX_RETRIES:
+                # 不可重试 或 已达最大重试次数 → 终止
+                break
+
+            # 可重试 → 指数退避
+            delay = RETRY_BASE_DELAY * (2 ** (attempt - 1))
+            logger.warning(
+                f"[store] 瞬时错误，{delay:.1f}s 后重试 "
+                f"(第 {attempt}/{MAX_RETRIES} 次): {e}"
+            )
+            await asyncio.sleep(delay)
+
+    # ── 所有重试均失败，返回错误 ──
+    logger.error(f"[store] 存储失败（已重试 {MAX_RETRIES} 次）: {last_error}")
+    return {"error": str(last_error), "done": True}

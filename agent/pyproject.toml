@@ -23,6 +23,7 @@ dependencies = [
     "redis>=5.0.0",                 # Redis 客户端
     "langchain-redis>=0.1.0",       # LangChain Redis 集成（RedisVectorStore）
     "psycopg2-binary>=2.9.0",      # PostgreSQL 数据库驱动（元数据 + 全文检索）
+    "pgvector>=0.3.0",              # PostgreSQL 向量扩展（稠密向量持久化）
     # "chromadb>=0.5.0",            # ChromaDB（已切换到 Redis，保留注释供回退参考）
     "pymupdf>=1.24.0",              # PDF 解析
     "pdfplumber>=0.11.0",           # PDF 表格提取
@@ -34,10 +35,8 @@ dependencies = [
     "duckduckgo-search>=6.0.0",
     "tiktoken>=0.7.0",               # Token 精确计数（官方 trim_messages 配合使用）
 ]
-# MCP 集成（可选增强 —— 动态工具发现）
-mcp = ["langchain-mcp-adapters>=0.1.0"]
-
 [project.optional-dependencies]
+mcp = ["langchain-mcp-adapters>=0.1.0"]
 dev = ["mypy>=1.11.1", "ruff>=0.6.1"]
 
 [dependency-groups]

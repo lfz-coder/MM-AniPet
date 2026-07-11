@@ -22,40 +22,69 @@
 
 import os
 import re
+import sys
+
+from src.agent.tools.definitions import get_tool_risk_map
 
 # ---------------------------------------------------------------------------
-# 工具风险等级映射 —— 定义每个工具的安全级别
+# 工具风险等级映射 —— 从 TOOL_DEFINITIONS（单一事实来源）自动派生
 # ---------------------------------------------------------------------------
-TOOL_RISK = {
-    # auto 级：只读操作，无副作用，自动执行无需确认
-    "search_knowledge_base": "auto",
-    "read_file": "auto",
-    "list_directory": "auto",
-    "search_files": "auto",
-    "get_system_info": "auto",
-    "read_clipboard": "auto",
-    "screenshot": "auto",
-    "find_window": "auto",
-    # confirm 级：写操作或有外部影响，需要用户确认
-    "write_file": "confirm",
-    "create_directory": "confirm",
-    "move_file": "confirm",
-    "delete_file": "confirm",
-    "run_shell": "confirm",
-    "open_application": "confirm",
-    "keyboard_type": "confirm",
-    "mouse_click": "confirm",
-    "web_search": "confirm",
-    "web_fetch": "confirm",
-    "write_clipboard": "confirm",
-    # confirm 级：子图工具 —— 涉及数据库写入 / 多步骤执行 / 外部网络
-    "ingest_documents": "confirm",          # 文档摄入：解析+分块+向量存储（写数据库）
-    "execute_orchestrated_task": "confirm", # 编排执行：多步骤任务，可能写文件/执行命令
-    "execute_supervised_task": "confirm",   # 主管分配：跨领域专家执行，可能写文件
-    "execute_reflective_task": "confirm",   # 反思审查：含执行+审查，可能写文件
-    # auto 级子图工具：只读知识库查询
-    "query_knowledge_base": "auto",         # 已在 auto 列表中，此处保留一致性
-}
+# 不再手动维护两份工具列表。新增工具只需在 tools/definitions.py 的
+# TOOL_DEFINITIONS 中注册（含 risk 字段），风险等级自动同步到此处。
+TOOL_RISK: dict[str, str] = get_tool_risk_map()
+
+# ---------------------------------------------------------------------------
+# 平台感知：按操作系统动态生成路径黑名单
+# ---------------------------------------------------------------------------
+
+def _build_blocked_prefixes() -> list[str]:
+    """按当前操作系统生成路径前缀黑名单（禁止访问的系统关键目录）。"""
+    if sys.platform == "win32":
+        # Windows: 系统目录 + WSL 虚拟目录
+        prefixes = ["C:/Windows", "C:/Program Files", "C:/Program Files (x86)"]
+        system_drive = os.getenv("SystemDrive", "C:")
+        if system_drive != "C:":
+            prefixes.extend([
+                f"{system_drive}/Windows",
+                f"{system_drive}/Program Files",
+                f"{system_drive}/Program Files (x86)",
+            ])
+        return prefixes
+    else:
+        # macOS / Linux: Unix 系统目录
+        return ["/System", "/etc", "/boot", "/usr/lib", "/lib64"]
+
+
+def _build_blocked_contains() -> list[str]:
+    """按当前操作系统生成路径包含黑名单（敏感数据目录片段）。"""
+    common = [".ssh", ".gnupg"]
+    if sys.platform == "win32":
+        return common + ["AppData/Roaming", "NTUSER.DAT"]
+    else:
+        return common + [".config/autostart", "/proc/", "crontab"]
+
+
+def _build_dangerous_patterns() -> list[str]:
+    """按当前操作系统生成危险 Shell 命令模式。"""
+    common = [
+        r"rm\s+(-rf?\s+)?/",        # 递归删除根目录（Win Git Bash / Unix）
+        r">\s*/dev/",                 # 覆盖设备文件
+        r"mkfs\.",                    # 创建文件系统
+        r"dd\s+if=",                  # 磁盘镜像操作
+        r"shutdown",                  # 关机命令
+        r"reboot",                    # 重启命令
+        r":\(\)\s*\{\s*:",            # Fork 炸弹（Shellshock 变种）
+    ]
+    if sys.platform == "win32":
+        return common + [
+            r"del\s+/[fq]\s",           # Windows 强制删除（系统范围）
+            r"format\s",                # 格式化磁盘
+            r"rmdir\s+/[sS]\s+C:",     # Windows 递归删除系统目录
+        ]
+    else:
+        return common + [
+            r"chmod\s+777\s+/",        # 修改根目录权限为 777
+        ]
 
 
 class SafetyGuard:
@@ -67,7 +96,7 @@ class SafetyGuard:
     - _is_blocked_path(): 检查路径是否在黑名单中
 
     设计说明：
-    - 路径黑名单采用前缀匹配 + 包含匹配两种策略
+    - 路径黑名单按平台动态生成（Windows/macOS/Linux），不再硬编码
     - 危险命令使用正则模式匹配，覆盖常见攻击模式
     - 路径穿越检测：检查路径中是否包含 ".." 分量
     - 所有路径操作前都会展开用户目录（~）并解析符号链接
@@ -83,37 +112,14 @@ class SafetyGuard:
         os.path.expanduser("~/Music"),
     ]
 
-    # 路径前缀黑名单 —— 以这些前缀开头的路径禁止访问（系统关键目录）
-    BLOCKED_PREFIXES = [
-        "C:/Windows",
-        "C:/Program Files",
-        "C:/Program Files (x86)",
-        "/System",
-        "/etc",
-        "/boot",
-    ]
+    # 路径前缀黑名单 —— 按平台动态生成（系统关键目录）
+    BLOCKED_PREFIXES: list[str] = _build_blocked_prefixes()
 
-    # 路径包含黑名单 —— 路径中包含这些片段则禁止访问（敏感数据目录）
-    BLOCKED_CONTAINS = [
-        ".ssh",              # SSH 密钥目录
-        ".gnupg",            # GPG 密钥目录
-        "AppData/Roaming",   # Windows 用户应用数据
-        "NTUSER.DAT",        # Windows 注册表文件
-    ]
+    # 路径包含黑名单 —— 按平台动态生成（敏感数据目录片段）
+    BLOCKED_CONTAINS: list[str] = _build_blocked_contains()
 
-    # 危险命令模式 —— 匹配这些正则表达式的 Shell 命令将被拒绝
-    DANGEROUS_PATTERNS = [
-        r"rm\s+(-rf?\s+)?/",     # 递归删除根目录
-        r"format\s",              # 格式化磁盘
-        r"del\s+/[fq]\s",        # Windows 强制删除
-        r">\s*/dev/",             # 覆盖设备文件
-        r"mkfs\.",                # 创建文件系统
-        r"dd\s+if=",              # 磁盘镜像操作
-        r"shutdown",              # 关机命令
-        r"reboot",                # 重启命令
-        r"chmod\s+777\s+/",       # 修改根目录权限为 777
-        r":\(\)\s*\{\s*:",        # Fork 炸弹（Shellshock 变种）
-    ]
+    # 危险命令模式 —— 按平台动态生成
+    DANGEROUS_PATTERNS: list[str] = _build_dangerous_patterns()
 
     # 运行时限制
     MAX_EXECUTION_TIME = 30          # Shell 命令最大执行时间（秒）

@@ -1,15 +1,16 @@
 #pragma once
 
 #include <QWidget>
-#include <QProcess>
 #include <QSystemTrayIcon>
 #include <QTimer>
-#include "PetWidget.h"
-#include "ControlPanel.h"
-#include "BackendClient.h"
-#include "SpeechPlayer.h"
-#include "PetStatus.h"
-#include "VoiceManager.h"
+#include <QNetworkAccessManager>
+#include "pet/PetWidget.h"
+#include "ui/ControlPanel.h"
+#include "network/BackendClient.h"
+#include "audio/SpeechPlayer.h"
+#include "state/PetStatus.h"
+#include "audio/VoiceManager.h"
+#include "state/ConversationManager.h"
 #include <QGraphicsOpacityEffect>
 #include <QPropertyAnimation>
 
@@ -25,37 +26,34 @@ protected:
     void closeEvent(QCloseEvent *event) override;
 
 private slots:
-    void onHealthOk();
-    void onHealthFailed();
-    void onGreeting(const QString &greeting);
-    void onBroadcast(const QString &phrase);
     void onChatToken(const QString &token);
     void onChatDone(const QString &fullText);
     void onChatError(const QString &error);
-    void onConfigReceived(const QJsonObject &config);
-    void onHungryAlert();
+    void checkConnection();
 
 private:
     void showPanel(int tab);
-    void startBackend();
-    void stopBackend();
     void setupTray();
     void setupConnections();
-    void pollHealth();
-    void requestBroadcast();
+    void loadLocalConfig();
+    void updateConnectionStatus(bool connected);
+
+    // 会话管理
+    void onNewConversation();
+    void onSwitchConversation(int index);
+    void refreshConversationList();
 
     PetWidget m_pet;
     ControlPanel m_panel;
     QSystemTrayIcon m_tray;
-    QProcess m_backend;
-    QTimer m_healthTimer;
-    QTimer m_broadcastTimer;
     SpeechPlayer m_speech;
     PetStatus m_petStatus;
     VoiceManager m_voiceManager;
 
-    int m_healthRetries = 0;
-    bool m_sleeping = false;
+    QNetworkAccessManager m_healthHttp;   ///< 健康检查 HTTP
+    QTimer m_healthTimer;                 ///< 定时健康检查
+    bool m_connected = false;
+
     QString m_petName = QStringLiteral("小咪");
     QString m_spinePath;
 

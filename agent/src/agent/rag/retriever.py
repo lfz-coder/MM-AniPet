@@ -49,6 +49,8 @@ from langchain_core.retrievers import BaseRetriever
 
 from src.agent.rag.store import retrieve_dense, retrieve_sparse, _get_redis_retriever
 
+import re
+
 
 # ============================================================================
 # RRF（Reciprocal Rank Fusion）常量
@@ -62,6 +64,241 @@ from src.agent.rag.store import retrieve_dense, retrieve_sparse, _get_redis_retr
 #      标准值 k=60（Elasticsearch 默认）。
 
 RRF_K = 60
+
+# ── 自适应检索权重映射 ──
+# 根据 query 类型动态调整稠密/稀疏在 RRF 融合中的权重。
+# semantic: 概念理解类问题，偏语义；precise: 精确查找类，偏关键词。
+QUERY_TYPE_WEIGHTS = {
+    "semantic": {"dense": 0.75, "sparse": 0.25},
+    "precise":  {"dense": 0.20, "sparse": 0.80},
+    "mixed":    {"dense": 0.50, "sparse": 0.50},
+}
+
+
+def _classify_query(query: str) -> str:
+    """零延迟查询分类 —— 纯规则，不调用 LLM。
+
+    根据 query 的语言特征判断其属于概念理解型（semantic）、
+    精确查找型（precise）还是混合型（mixed）。
+
+    分类信号：
+
+      semantic 信号（+1 分 / 条）：
+        - 以"什么/如何/为什么/怎么/怎样/请解释/介绍一下/说说"开头
+        - 以问号（？?）结尾
+        - 句子长度 > 20 个汉字/英文单词
+        - 含概念性关键词：区别、对比、优缺点、原理、概念、定义、作用、意义、特点、
+          分类、流程、方法、步骤、原因、背景、概述、总结
+
+      precise 信号（+1 分 / 条）：
+        - 含错误码模式：E10023、0xDEAD、ERR_XXX、500/404 等 HTTP 状态码
+        - 含版本号：3.12.1、v2.0.0 等
+        - 含数字+单位：100W、500mA、2.5GHz 等
+        - 含明显的产品型号：字母+数字组合（X2000、RTX4090、iPhone15）
+        - 句子很短（< 8 个字符）且不含疑问词
+        - 含价格/配置/参数/规格/尺寸/重量等精确属性词
+
+      Args:
+          query: 用户查询文本。
+
+      Returns:
+          str: "semantic" | "precise" | "mixed"
+    """
+    semantic_score = 0
+    precise_score = 0
+
+    text = query.strip()
+    text_lower = text.lower()
+    char_count = len(text)
+
+    # ── semantic 信号 ──
+    # 疑问词开头
+    semantic_starters = (
+        r'^(什么|如何|为什么|怎么|怎样|是否|有没有|哪些|哪[个种些]|'
+        r'请解释|解释一下|介绍一下|说说|介绍下|阐述|概述|总结|归纳)'
+    )
+    if re.search(semantic_starters, text):
+        semantic_score += 1
+
+    # 问号结尾
+    if re.search(r'[？?]$', text):
+        semantic_score += 1
+
+    # 长句子（中文字数或英文单词数 > 20）
+    # 粗略估算：中文字符 + 英文单词
+    chinese_chars = len(re.findall(r'[一-鿿]', text))
+    english_words = len(re.findall(r'[a-zA-Z]+', text))
+    if chinese_chars + english_words > 20:
+        semantic_score += 1
+
+    # 概念性关键词
+    concept_keywords = (
+        r'区别|对比|比较|优缺点|优点|缺点|原理|概念|定义|'
+        r'作用|意义|特点|特征|分类|流程|方法|步骤|原因|'
+        r'背景|概述|总结|归纳|关系|影响|趋势|发展|历史|'
+        r'组成部分|组成|结构|架构|设计|思想|本质'
+    )
+    if re.search(concept_keywords, text):
+        semantic_score += 1
+
+    # ── precise 信号 ──
+    # 错误码模式: E10023, ERR_TIMEOUT, 0xDEADBEEF, 500/404
+    error_patterns = (
+        r'\b[A-Z]\d{4,}\b|'              # E10023, P1234（单字母+4位以上数字）
+        r'[A-Z]{2,}[_-]?\d{3,}|'         # ERR_500, SYS_10023
+        r'0x[0-9A-Fa-f]{3,}|'            # 0xDEAD
+        r'\b[45]\d{2}\b'                 # HTTP 500, 404
+    )
+    if re.search(error_patterns, text):
+        precise_score += 1
+
+    # 版本号: 3.12.1, v2.0.0
+    if re.search(r'\bv?\d+\.\d+(\.\d+)?\b', text):
+        precise_score += 1
+
+    # 数字+单位: 100W, 500mA, 2.5GHz, 32GB, 256mm
+    if re.search(r'\d+\.?\d*\s*(W|kW|mA|A|V|GHz|MHz|GB|MB|TB|mm|cm|m|kg|g|元|块)\b', text):
+        precise_score += 1
+
+    # 产品型号: 字母+数字组合（X2000, RTX4090, iPhone15）
+    if re.search(r'\b[A-Z]{2,}[-\s]?\d{2,}[A-Za-z]*\b', text):
+        precise_score += 1
+
+    # 很短且无问号 → 大概率是关键词搜索
+    if char_count < 8 and not re.search(r'[？?]', text) and chinese_chars < 4:
+        precise_score += 1
+
+    # 精确属性词
+    precise_keywords = (
+        r'价格|多少钱|售价|配置|参数|规格|尺寸|重量|功率|'
+        r'容量|速度|频率|分辨率|型号|版本号|日期|时间|'
+        r'地址|端口|路径|文件名|函数名'
+    )
+    if re.search(precise_keywords, text):
+        precise_score += 1
+
+    # ── 后处理：强 precise 信号应抑制弱 semantic 信号 ──
+    # 当 query 包含错误码、版本号等精确标识符时，"怎么解决/如何使用"
+    # 这类词本质上是操作指引而非概念理解，不应归入 semantic。
+    if precise_score >= 2 and semantic_score == 1:
+        # 只有一个 semantic 信号（通常是疑问词），且 precise 信号≥2
+        # → 主导倾向是精确查找
+        semantic_score = 0
+
+    # ── 判定 ──
+    if semantic_score > precise_score:
+        return "semantic"
+    elif precise_score > semantic_score:
+        return "precise"
+    else:
+        return "mixed"
+
+
+def _weighted_rrf_fusion(
+    result_sets: list[list[dict]],
+    top_k: int = 15,
+    k: int = RRF_K,
+    dense_weight: float = 0.5,
+    sparse_weight: float = 0.5,
+) -> list[dict]:
+    """加权 RRF 融合 —— 在排名融合基础上引入稠密/稀疏权重。
+
+    相比纯 RRF（_rrf_fusion），此函数对稠密路和稀疏路的 RRF 分数
+    分别乘以对应权重后再累加，从而实现"倾向语义"或"倾向关键词"的动态调整。
+
+    公式:
+        score = w_dense × Σ(1/(k+rank_dense_i)) + w_sparse × Σ(1/(k+rank_sparse_j))
+        其中 rank_dense_i 是该文档在稠密结果中的排名位置，
+        rank_sparse_j 是其在稀疏结果中的排名位置。
+
+    约定:
+        result_sets[0] = dense results（稠密向量检索结果）
+        result_sets[1] = sparse results（稀疏关键词检索结果）
+
+    Args:
+        result_sets: 多路检索结果列表，第 0 路为 dense，第 1 路为 sparse。
+        top_k: 最终返回数量。
+        k: RRF 平滑常数，默认 60。
+        dense_weight: 稠密路权重。
+        sparse_weight: 稀疏路权重。
+
+    Returns:
+        list[dict]: 加权 RRF 融合并截断后的结果列表。
+    """
+    if len(result_sets) < 2:
+        return _rrf_fusion(result_sets, top_k=top_k, k=k)
+
+    dense_results, sparse_results = result_sets[0], result_sets[1]
+    rrf_scores: dict[str, float] = {}
+    chunk_map: dict[str, dict] = {}
+
+    # 稠密路（加权）
+    for rank, chunk in enumerate(dense_results, start=1):
+        cid = chunk.get("chunk_id", "")
+        if not cid:
+            continue
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + dense_weight / (k + rank)
+        if cid not in chunk_map:
+            chunk_map[cid] = dict(chunk)
+
+    # 稀疏路（加权）
+    for rank, chunk in enumerate(sparse_results, start=1):
+        cid = chunk.get("chunk_id", "")
+        if not cid:
+            continue
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + sparse_weight / (k + rank)
+        if cid not in chunk_map:
+            chunk_map[cid] = dict(chunk)
+
+    # 按加权 RRF 分数降序排列
+    sorted_ids = sorted(rrf_scores, key=lambda cid: rrf_scores[cid], reverse=True)
+    fused = []
+    for cid in sorted_ids[:top_k]:
+        chunk = chunk_map[cid]
+        chunk["score"] = rrf_scores[cid]
+        chunk["source"] = "rrf_weighted"
+        fused.append(chunk)
+    return fused
+
+
+def _weighted_rrf_fusion_multi(
+    weighted_sets: list[tuple[list[dict], float]],
+    top_k: int = 15,
+    k: int = RRF_K,
+) -> list[dict]:
+    """多路加权 RRF 融合 —— 支持任意数量的带权结果集。
+
+    每路结果附带一个 weight，在 RRF 排名分数基础上乘以该权重后累加。
+    适用于 multi_query_retrieve 等需要多子查询多路融合的场景。
+
+    Args:
+        weighted_sets: [(results, weight), ...] 每路结果及其权重。
+        top_k: 最终返回数量。
+        k: RRF 平滑常数。
+
+    Returns:
+        list[dict]: 加权 RRF 融合并截断后的结果列表。
+    """
+    rrf_scores: dict[str, float] = {}
+    chunk_map: dict[str, dict] = {}
+
+    for results, weight in weighted_sets:
+        for rank, chunk in enumerate(results, start=1):
+            cid = chunk.get("chunk_id", "")
+            if not cid:
+                continue
+            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + weight / (k + rank)
+            if cid not in chunk_map:
+                chunk_map[cid] = dict(chunk)
+
+    sorted_ids = sorted(rrf_scores, key=lambda cid: rrf_scores[cid], reverse=True)
+    fused = []
+    for cid in sorted_ids[:top_k]:
+        chunk = chunk_map[cid]
+        chunk["score"] = rrf_scores[cid]
+        chunk["source"] = "rrf_weighted_multi"
+        fused.append(chunk)
+    return fused
 
 
 def _rrf_fusion(
@@ -113,21 +350,58 @@ def _rrf_fusion(
 def hybrid_retrieve(
     query: str, top_k: int = 15, dense_weight: float = 0.6, sparse_weight: float = 0.4,
 ) -> list[dict]:
-    """标准混合检索：稠密向量 + 稀疏关键词，RRF 融合。
+    """自适应混合检索：根据 query 特征动态调整稠密/稀疏权重。
 
-    两路各取 20 个候选，通过 RRF 算法融合排名。
-    dense_weight / sparse_weight 保留参数以向后兼容，但 RRF 模式下不使用。
+    内部流程：
+      1. _classify_query(query) → 判定为 semantic / precise / mixed
+      2. 查 QUERY_TYPE_WEIGHTS 获取对应权重
+      3. 两路各取 20 个候选
+      4. _weighted_rrf_fusion() 按照权重融合排名
+
+    dense_weight / sparse_weight 保留参数以向后兼容，
+    但在默认路径中不使用（由自适应分类决定权重）。
 
     参数：
         query: 用户查询文本。
         top_k: 最终返回的结果数量，默认15。
 
     返回值：
-        list[dict]: RRF 融合后的检索结果列表。
+        list[dict]: 加权 RRF 融合后的检索结果列表。
     """
+    return adaptive_hybrid_retrieve(query, top_k=top_k)
+
+
+def adaptive_hybrid_retrieve(query: str, top_k: int = 15) -> list[dict]:
+    """自适应混合检索 —— 根据 query 特征动态选择稠密/稀疏融合权重。
+
+    分类 → 权重映射 → 加权 RRF 融合。
+
+    参数：
+        query: 用户查询文本。
+        top_k: 最终返回的结果数量，默认15。
+
+    返回值：
+        list[dict]: 加权 RRF 融合后的检索结果列表，每项附加 query_type 字段。
+    """
+    query_type = _classify_query(query)
+    weights = QUERY_TYPE_WEIGHTS.get(query_type, QUERY_TYPE_WEIGHTS["mixed"])
+
     dense_results = retrieve_dense(query, top_k=20)
     sparse_results = retrieve_sparse(query, top_k=20)
-    return _rrf_fusion([dense_results, sparse_results], top_k=top_k)
+
+    results = _weighted_rrf_fusion(
+        [dense_results, sparse_results],
+        top_k=top_k,
+        dense_weight=weights["dense"],
+        sparse_weight=weights["sparse"],
+    )
+
+    # 附带 query_type，供下游（如 generate_rag_node）参考
+    for r in results:
+        r.setdefault("metadata", {})
+        r["metadata"]["query_type"] = query_type
+
+    return results
 
 
 def hyde_hybrid_retrieve(
@@ -137,23 +411,38 @@ def hyde_hybrid_retrieve(
     dense_weight: float = 0.6,
     sparse_weight: float = 0.4,
 ) -> list[dict]:
-    """HyDE 增强混合检索：假设答案做稠密检索 + 原始查询做稀疏检索，RRF 融合。
+    """HyDE 增强混合检索：假设答案做稠密检索 + 原始查询做稀疏检索，自适应加权 RRF。
 
     稠密检索使用假设答案（与文档嵌入空间更接近），
     稀疏检索使用原始查询（精确关键词匹配），
-    两路结果通过 RRF 融合。
+    两路结果通过自适应加权 RRF 融合。
 
     参数：
-        query: 原始用户查询（用于稀疏检索）。
+        query: 原始用户查询（用于稀疏检索 + 自适应分类）。
         hypothesis: LLM 生成的假设性答案（用于稠密检索）。
         top_k: 最终返回的结果数量，默认15。
 
     返回值：
-        list[dict]: RRF 融合后的检索结果列表。
+        list[dict]: 加权 RRF 融合后的检索结果列表。
     """
+    query_type = _classify_query(query)
+    weights = QUERY_TYPE_WEIGHTS.get(query_type, QUERY_TYPE_WEIGHTS["mixed"])
+
     dense_results = retrieve_dense(hypothesis, top_k=20)
     sparse_results = retrieve_sparse(query, top_k=20)
-    return _rrf_fusion([dense_results, sparse_results], top_k=top_k)
+
+    results = _weighted_rrf_fusion(
+        [dense_results, sparse_results],
+        top_k=top_k,
+        dense_weight=weights["dense"],
+        sparse_weight=weights["sparse"],
+    )
+
+    for r in results:
+        r.setdefault("metadata", {})
+        r["metadata"]["query_type"] = query_type
+
+    return results
 
 
 def multi_query_retrieve(
@@ -161,30 +450,44 @@ def multi_query_retrieve(
     hypothesis: str = "",
     top_k: int = 15,
 ) -> list[dict]:
-    """多查询增强检索：对多个查询变体分别执行稠密+稀疏检索，RRF 融合。
+    """多查询增强检索：自适应权重 + 多子查询多路 RRF 融合。
 
-    适用于 complex/multi_hop 类型查询——拆解出的子查询各自召回，
-    通过 RRF 自动提升被多路共同命中的文档。
+    适用于 complex/multi_hop 类型查询 —— 每个子查询的稠密/稀疏路
+    按自适应权重参与融合，多子查询结果通过加权 RRF 统一排序。
 
     Args:
-        queries: 多个查询变体 / 子查询列表。
+        queries: 多个查询变体 / 子查询列表。第一个 query 用于自适应分类。
         hypothesis: HyDE 假设答案（可选，非空时额外增加一路稠密检索）。
         top_k: 最终返回数量。
 
     Returns:
-        list[dict]: RRF 融合后的检索结果列表。
+        list[dict]: 加权 RRF 融合后的检索结果列表。
     """
-    result_sets: list[list[dict]] = []
+    # 用第一个原始 query 做分类（子查询是 LLM 生成的，可能失去原始特征）
+    primary_query = queries[0] if queries else ""
+    query_type = _classify_query(primary_query)
+    weights = QUERY_TYPE_WEIGHTS.get(query_type, QUERY_TYPE_WEIGHTS["mixed"])
+
+    # 多子查询 → 多对 (dense, sparse)，全部参与融合
+    # dense 和 sparse 结果分组加权
+    all_weighted: list[tuple[list[dict], float]] = []
 
     for q in queries:
-        result_sets.append(retrieve_dense(q, top_k=20))
-        result_sets.append(retrieve_sparse(q, top_k=20))
+        dense_r = retrieve_dense(q, top_k=20)
+        sparse_r = retrieve_sparse(q, top_k=20)
+        if dense_r:
+            all_weighted.append((dense_r, weights["dense"]))
+        if sparse_r:
+            all_weighted.append((sparse_r, weights["sparse"]))
 
-    # HyDE 路：用假设答案做稠密检索
+    # HyDE 路：假设答案做稠密检索，权重同 dense
     if hypothesis:
-        result_sets.append(retrieve_dense(hypothesis, top_k=20))
+        hyde_dense = retrieve_dense(hypothesis, top_k=20)
+        if hyde_dense:
+            all_weighted.append((hyde_dense, weights["dense"]))
 
-    return _rrf_fusion(result_sets, top_k=top_k)
+    # 统一加权 RRF
+    return _weighted_rrf_fusion_multi(all_weighted, top_k=top_k)
 
 
 # ============================================================================
@@ -362,28 +665,16 @@ class HybridRetriever(BaseRetriever):
     """稀疏检索的融合权重。"""
 
     def _get_relevant_documents(self, query: str, *, run_manager=None) -> list[Document]:
-        """执行混合检索并返回 LangChain Document 列表。
-
-        参数：
-            query: 查询文本字符串。
-            run_manager: LangChain 回调管理器（可选）。
-
-        返回值：
-            list[Document]: 按融合分数降序排列的 Document 列表。
-        """
-        chunks = hybrid_retrieve(
-            query,
-            top_k=self.top_k,
-            dense_weight=self.dense_weight,
-            sparse_weight=self.sparse_weight,
-        )
+        """执行自适应混合检索并返回 LangChain Document 列表。"""
+        chunks = hybrid_retrieve(query, top_k=self.top_k)
         return _chunks_to_documents(chunks)
 
 
 class HyDERetriever(BaseRetriever):
-    """LangChain 标准检索器 —— HyDE 增强混合检索。
+    """LangChain 标准检索器 —— HyDE 增强混合检索（自适应权重）。
 
     使用假设答案进行稠密检索，原始查询进行稀疏检索。
+    检索权重根据 query 特征自适应调整。
     适用于短查询和口语化查询的场景。
 
     使用示例：
@@ -394,40 +685,16 @@ class HyDERetriever(BaseRetriever):
     top_k: int = 15
     """最终返回的文档数量。"""
 
-    dense_weight: float = 0.6
-    """稠密检索的融合权重。"""
-
-    sparse_weight: float = 0.4
-    """稀疏检索的融合权重。"""
-
     hypothesis: str = ""
     """假设答案文本（由 HyDE 节点生成）。
-    若为空字符串，则回退为标准混合检索。"""
+    若为空字符串，则回退为标准自适应混合检索。"""
 
     def _get_relevant_documents(self, query: str, *, run_manager=None) -> list[Document]:
-        """执行 HyDE 增强检索并返回 LangChain Document 列表。
-
-        参数：
-            query: 查询文本字符串。
-            run_manager: LangChain 回调管理器（可选）。
-
-        返回值：
-            list[Document]: 按融合分数降序排列的 Document 列表。
-        """
+        """执行 HyDE 增强自适应检索并返回 LangChain Document 列表。"""
         if self.hypothesis:
-            chunks = hyde_hybrid_retrieve(
-                query, self.hypothesis,
-                top_k=self.top_k,
-                dense_weight=self.dense_weight,
-                sparse_weight=self.sparse_weight,
-            )
+            chunks = hyde_hybrid_retrieve(query, self.hypothesis, top_k=self.top_k)
         else:
-            chunks = hybrid_retrieve(
-                query,
-                top_k=self.top_k,
-                dense_weight=self.dense_weight,
-                sparse_weight=self.sparse_weight,
-            )
+            chunks = hybrid_retrieve(query, top_k=self.top_k)
         return _chunks_to_documents(chunks)
 
 

@@ -48,11 +48,11 @@ import numpy as np
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import HumanMessage, BaseMessage
-from langgraph.config import get_config
 from langgraph.runtime import Runtime
 
 from src.agent.common.context import ContextSchema
 from src.agent.common.llm import model, get_embedding_model
+from src.agent.common.session import make_session_key
 from src.agent.state import AniPetState
 from src.agent.tools.retriever import retrieve_tools
 from src.agent.tools.collection import get_tools_by_names
@@ -139,11 +139,13 @@ class _CacheEntry:
     """单条语义缓存条目。
 
     Attributes:
-        query_embedding: 查询文本的 1024 维归一化向量（BGE-M3 dense embedding）
+        query_text: 原始查询文本（用于精确字符串匹配回退）
+        query_embedding: 查询文本的归一化向量（BGE-M3 / m3e dense embedding）
         tool_names: 该查询对应的工具名称列表
         timestamp: 创建时间戳（time.time()），用于 TTL 过期判定
         access_count: 命中次数（预留，可用于热度统计）
     """
+    query_text: str
     query_embedding: np.ndarray
     tool_names: list[str]
     timestamp: float = field(default_factory=time.time)
@@ -186,36 +188,8 @@ class SemanticCache:
 
     @staticmethod
     def _make_session_key(runtime: Runtime[ContextSchema] | None) -> str:
-        """从 runtime 和当前 LangGraph 配置中提取会话标识符。
-
-        组合 user_id + thread_id 实现用户级和对话级的双重隔离：
-        - 不同用户之间的缓存完全隔离（隐私保护）
-        - 同一用户的不同对话线程也隔离（工具需求可能不同）
-
-        Args:
-            runtime: LangGraph 运行时上下文，含 user_id 等信息
-
-        Returns:
-            str: 格式为 "{user_id}:{thread_id}" 的会话键
-        """
-        # 从 runtime.context 提取 user_id
-        user_id = "default"
-        if runtime is not None and runtime.context is not None:
-            ctx = runtime.context
-            if isinstance(ctx, dict):
-                user_id = ctx.get("user_id", "default")
-            elif hasattr(ctx, "user_id"):
-                user_id = getattr(ctx, "user_id", "default")
-
-        # 从 LangGraph config 提取 thread_id
-        thread_id = "default"
-        try:
-            config = get_config()
-            thread_id = config.get("configurable", {}).get("thread_id", "default")
-        except Exception:
-            pass  # get_config 不可用时（如非 LangGraph 上下文）使用默认值
-
-        return f"{user_id}:{thread_id}"
+        """从 runtime 和当前 LangGraph 配置中提取会话标识符（委托给公共工具函数）。"""
+        return make_session_key(runtime)
 
     # ------------------------------------------------------------------
     # 向量化
@@ -299,9 +273,22 @@ class SemanticCache:
     def _exact_lookup(self, query: str, entries: list[_CacheEntry]) -> list[str] | None:
         """精确字符串匹配（语义缓存不可用时的回退策略）。
 
-        由于缓存条目只存储向量而非原始文本，精确匹配不可用。
-        直接返回 None，让调用方走完整检索流程。
+        遍历缓存条目，检查 query 是否与条目的 query_text 完全相同。
+        匹配成功时将条目移到 LRU 末尾（最近使用）并更新访问计数。
+
+        Args:
+            query: 用户原始消息文本
+            entries: 当前会话的有效缓存条目列表
+
+        Returns:
+            list[str] | None: 精确匹配命中的工具名称列表，未命中返回 None
         """
+        for i, entry in enumerate(entries):
+            if entry.query_text == query:
+                entry.access_count += 1
+                entries.pop(i)
+                entries.append(entry)
+                return entry.tool_names
         return None
 
     # ------------------------------------------------------------------
@@ -324,6 +311,7 @@ class SemanticCache:
             return  # 向量化失败 → 不缓存
 
         entry = _CacheEntry(
+            query_text=query,
             query_embedding=query_emb,
             tool_names=list(tool_names),
         )
@@ -523,9 +511,10 @@ class ToolRetrievalMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
             return None  # 如果筛选结果为空，保留全量工具
 
         # 步骤 4：写入语义缓存
-        # 用 refined_query 而非 user_message 作为缓存键的向量输入：
-        # 提炼后的意图更精炼，语义匹配更准确
-        _semantic_cache.store(refined_query, session_key, tool_names)
+        # 用 user_message 而非 refined_query 作为缓存键的向量输入：
+        # lookup 在意图提炼之前用 user_message 查询 → store 必须用同样的文本
+        # 确保缓存查找和存储使用一致的向量化输入
+        _semantic_cache.store(user_message, session_key, tool_names)
 
         # 步骤 5：将筛选后的工具存入 state
         return {"_active_tools": filtered_tools}

@@ -1,29 +1,32 @@
-"""RAG 查询子图 —— 完整的检索增强生成流水线，含 HyDE 和重排序。
+"""RAG 查询子图 —— 完整的检索增强生成流水线，含动态 HyDE 和重排序。
 
 RAG (Retrieval-Augmented Generation) 查询流水线包含六个处理阶段：
 
 流水线阶段：
-1. rewrite_query（查询重写）：消解指代、扩展查询词，提升检索命中率
-2. hyde（假设文档生成）：生成假设性答案用于增强稠密检索
-3. retrieve（混合检索）：HyDE 稠密检索 + 原始查询稀疏检索的融合
+1. rewrite_query（查询分析）：分类 + 拆解 + 关键词提取，指导检索策略
+2. hyde（假设文档生成，动态按需触发）：仅短查询/关键词触发，长问句跳过
+3. retrieve（混合检索）：稠密向量（Redis HNSW / PG pgvector）+ 稀疏关键词
+   （PG tsquery）两路粗召回 → RRF 融合取 Top-K
 4. rerank（重排序）：使用 Cross-Encoder BGE-Reranker-v2-m3 精确打分
-5. compress（压缩去重）：去重、截断至 token 预算、添加来源标记
-6. generate（生成回答）：基于检索结果以猫耳人设生成带引用的回答
+5. compress（压缩去重）：语义去重、分数感知截断、添加来源标记
+6. generate（生成回答）：基于检索结果以清雅人设生成带引用的回答
 
 图结构（线性流水线）：
     START → rewrite_query → hyde → retrieve → rerank → compress → generate → END
 
 设计理念：
 - 线性流水线：每个阶段的输出是下一阶段的输入，数据单向流动
-- HyDE 策略：用 LLM 生成假设答案作为检索查询，提升语义匹配度
-- 混合检索：结合稠密向量（语义）和稀疏检索（关键词）互补
+- 动态 HyDE：仅短查询/关键词触发 LLM 生成假设文档，长完整问句和纯编码跳过，
+  大幅减少 LLM 调用，平衡效果与成本
+- 混合检索：稠密支路（HyDE 文本向量 → Redis HNSW / PG pgvector）
+  + 稀疏支路（原始 query → PG tsquery）→ RRF 融合 → Top-K
 - 重排序优化：检索结果经 Cross-Encoder 重新打分，提升 Top-K 精度
 - 压缩截断：在送入 LLM 前压缩上下文，控制 token 消耗
 
 知识库来源：
 - 用户通过 /import 命令摄入的文档（PDF、Markdown、文本文件等）
-- 文档向量存储在 Redis 中，元数据存储在 PostgreSQL 中，支持持久化查询
-- 采用 Redis HNSW 索引实现毫秒级语义检索，PostgreSQL tsquery 实现关键词检索
+- PG pgvector 持久化稠密向量副本（数据安全层），Redis HNSW 热缓存（加速层）
+- PG tsquery 实现关键词倒排检索，RRF 融合两路结果
 """
 
 from langgraph.constants import START, END

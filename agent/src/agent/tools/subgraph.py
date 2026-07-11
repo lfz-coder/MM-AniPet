@@ -85,7 +85,7 @@ async def query_knowledge_base(query: str) -> str:
     返回带引用来源的完整回答。
     """
     if not query or not query.strip():
-        return "请提供要查询的具体问题喵~"
+        return "请提供要查询的具体问题"
 
     try:
         from src.agent.graphs.rag_graph import rag_graph
@@ -99,9 +99,9 @@ async def query_knowledge_base(query: str) -> str:
         if messages:
             last_msg = messages[-1]
             content = last_msg.content if hasattr(last_msg, "content") else str(last_msg)
-            return content if content else "知识库没有找到相关内容喵~"
+            return content if content else "知识库没有找到相关内容"
 
-        return "知识库查询完成，但没有生成回答喵~"
+        return "知识库查询完成，但没有生成回答"
 
     except Exception as e:
         return f"[知识库查询失败] {str(e)}"
@@ -120,7 +120,7 @@ async def execute_orchestrated_task(task: str) -> str:
     最多拆解 5 个子任务。
     """
     if not task or not task.strip():
-        return "请提供要执行的任务描述喵~"
+        return "请提供要执行的任务描述"
 
     try:
         from src.agent.modes.orchestrator import orchestrator_graph
@@ -140,7 +140,7 @@ async def execute_orchestrated_task(task: str) -> str:
             last_msg = messages[-1]
             return last_msg.content if hasattr(last_msg, "content") else str(last_msg)
 
-        return "编排任务执行完成喵~"
+        return "编排任务执行完成"
 
     except Exception as e:
         return f"[编排任务执行失败] {str(e)}"
@@ -159,7 +159,7 @@ async def execute_supervised_task(task: str) -> str:
     主管会自动选择 1-2 个最合适的专家。
     """
     if not task or not task.strip():
-        return "请提供要执行的任务描述喵~"
+        return "请提供要执行的任务描述"
 
     try:
         from src.agent.modes.supervisor import supervisor_graph
@@ -178,7 +178,7 @@ async def execute_supervised_task(task: str) -> str:
             last_msg = messages[-1]
             return last_msg.content if hasattr(last_msg, "content") else str(last_msg)
 
-        return "主管分配任务执行完成喵~"
+        return "主管分配任务执行完成"
 
     except Exception as e:
         return f"[主管任务执行失败] {str(e)}"
@@ -198,7 +198,7 @@ async def execute_reflective_task(task: str) -> str:
     最多反思 2 次。
     """
     if not task or not task.strip():
-        return "请提供要执行的任务描述喵~"
+        return "请提供要执行的任务描述"
 
     try:
         from src.agent.modes.reflect import reflect_graph
@@ -217,7 +217,7 @@ async def execute_reflective_task(task: str) -> str:
             last_msg = messages[-1]
             return last_msg.content if hasattr(last_msg, "content") else str(last_msg)
 
-        return "反思审查任务执行完成喵~"
+        return "反思审查任务执行完成"
 
     except Exception as e:
         return f"[反思任务执行失败] {str(e)}"
@@ -236,7 +236,7 @@ async def ingest_documents(paths: list[str]) -> str:
     返回摄入统计信息（文件数、块数、token 数等）。
     """
     if not paths:
-        return "请提供要摄入的文档路径喵~"
+        return "请提供要摄入的文档路径"
 
     try:
         from src.agent.graphs.rag_ingest_graph import rag_ingest_graph
@@ -260,7 +260,7 @@ async def ingest_documents(paths: list[str]) -> str:
         msg = f"✅ 已摄入 {files} 个文档{title_info}，共 {chunks} 个语义块，约 {tokens} tokens"
         if errors:
             msg += f"\n⚠️ 部分失败: {'; '.join(errors)}"
-        return msg + "喵~"
+        return msg
 
     except Exception as e:
         return f"[文档摄入失败] {str(e)}"
