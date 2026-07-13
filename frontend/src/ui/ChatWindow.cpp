@@ -1,6 +1,9 @@
 #include "ChatWindow.h"
+#include "state/DataCenter.h"
 #include "util/MarkdownParser.h"
 #include "util/ThemeConstants.h"
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QBoxLayout>
 #include <QGraphicsDropShadowEffect>
 #include <QKeyEvent>
@@ -108,8 +111,17 @@ ChatWindow::ChatWindow(QWidget *parent) : QWidget(parent)
         .arg(QString::number(Theme::kFontCaption), Theme::kBgCard,
              Theme::kBorder, QString::number(Theme::kRadiusSm), Theme::kTextSecondary));
     m_convCombo.setMaxVisibleItems(12);
+    // ★ findFriend 模式：disconnect → connect → call
     connect(&m_convCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            this, &ChatWindow::switchConversationRequested);
+            this, [this](int idx) {
+        DataCenter *dc = DataCenter::instance();
+        disconnect(dc, &DataCenter::conversationChanged, this, nullptr);
+        connect(dc, &DataCenter::conversationChanged, this,
+                [this](const QString &, const QString &title) {
+            setConversationTitle(title);
+        });
+        dc->switchConversationAsync(idx);
+    });
     convRow->addWidget(&m_convCombo);
 
     m_newConvBtn.setText(QStringLiteral("＋ 新对话"));
@@ -121,7 +133,21 @@ ChatWindow::ChatWindow(QWidget *parent) : QWidget(parent)
         "QPushButton:hover{background:%4;}")
         .arg(Theme::kAccent, QString::number(Theme::kRadiusPill),
              QString::number(Theme::kFontCaption), Theme::kAccentHover));
-    connect(&m_newConvBtn, &QPushButton::clicked, this, &ChatWindow::newConversationRequested);
+    connect(&m_newConvBtn, &QPushButton::clicked, this, [this]() {
+        DataCenter *dc = DataCenter::instance();
+        disconnect(dc, &DataCenter::conversationChanged, this, nullptr);
+        connect(dc, &DataCenter::conversationChanged, this,
+                [this](const QString &, const QString &title) {
+            setConversationTitle(title);
+        });
+        disconnect(dc, &DataCenter::conversationListUpdated, this, nullptr);
+        connect(dc, &DataCenter::conversationListUpdated, this, [this]() {
+            auto *dc2 = DataCenter::instance();
+            setConversationList(dc2->conversationTitles(),
+                                dc2->currentConversationIndex());
+        });
+        dc->newConversationAsync();
+    });
     convRow->addWidget(&m_newConvBtn);
 
     lay->addWidget(&m_convBar);
@@ -183,9 +209,13 @@ ChatWindow::ChatWindow(QWidget *parent) : QWidget(parent)
     lay->addWidget(&m_approvalBar);
 
     connect(&m_approveBtn, &QPushButton::clicked, this, [this]() {
-        emit approvalApproved(m_pendingApprovalId); clearApproval(); });
+        DataCenter::instance()->resumeRunAsync(true);
+        clearApproval();
+    });
     connect(&m_rejectBtn, &QPushButton::clicked, this, [this]() {
-        emit approvalRejected(m_pendingApprovalId); clearApproval(); });
+        DataCenter::instance()->resumeRunAsync(false);
+        clearApproval();
+    });
 
     // ── 输入行 ────────────────────────────────────────────
     auto *ir = new QHBoxLayout;
@@ -271,7 +301,53 @@ void ChatWindow::sendInput()
     m_thinkingPanel.hide();
     m_thinkingVisible = false;
     appendMessage(QStringLiteral("你"), m);
-    emit messageSent(m);
+    appendThinking(QStringLiteral("💭"), QStringLiteral("正在思考..."), Theme::kAccent);
+
+    DataCenter *dc = DataCenter::instance();
+
+    // ★ findFriend 模式：先 disconnect 旧连接，再 connect，再 call
+    disconnect(dc, &DataCenter::chatTokenReceived, this, nullptr);
+    connect(dc, &DataCenter::chatTokenReceived, this,
+            [this](const QString &t) { appendMessage(m_petName, t, true); });
+    disconnect(dc, &DataCenter::chatDone, this, nullptr);
+    connect(dc, &DataCenter::chatDone, this,
+            [this](const QString &) { finishThinking(); finishStreaming(); });
+    disconnect(dc, &DataCenter::chatError, this, nullptr);
+    connect(dc, &DataCenter::chatError, this,
+            [this](const QString &e) { appendMessage(m_petName, e); });
+    disconnect(dc, &DataCenter::agentEvent, this, nullptr);
+    connect(dc, &DataCenter::agentEvent, this,
+            [this](const QString &t, const QJsonObject &d) {
+        if (t == QStringLiteral("agent_think"))
+            appendThinking(QStringLiteral("🧠"),
+                QStringLiteral("模型推理中..."), Theme::kAccent);
+        else if (t == QStringLiteral("agent_executing"))
+            appendThinking(QStringLiteral("🔧"),
+                QStringLiteral("调用工具: %1").arg(d["tool"].toString()),
+                Theme::kWarning);
+        else if (t == QStringLiteral("agent_executed"))
+            appendThinking(QStringLiteral("✅"),
+                QStringLiteral("工具完成: %1")
+                    .arg(d["result"].toString().left(80)),
+                QStringLiteral("#66BB6A"));
+        else if (t == QStringLiteral("agent_confirm_required"))
+            showApproval(d["approval_id"].toString(),
+                d["tool"].toString(),
+                QJsonDocument(d["params"].toObject())
+                    .toJson(QJsonDocument::Compact));
+        else if (t == QStringLiteral("agent_done"))
+            appendThinking(QStringLiteral("✨"),
+                QStringLiteral("任务完成"), Theme::kAccent);
+        else if (t == QStringLiteral("agent_error"))
+            appendThinking(QStringLiteral("❌"),
+                d["error"].toString(), Theme::kDanger);
+        else if (t == QStringLiteral("agent_blocked"))
+            appendThinking(QStringLiteral("🚫"),
+                QStringLiteral("阻止: %1").arg(d["tool"].toString()),
+                Theme::kDanger);
+    });
+
+    dc->sendChatMessageAsync(m);
     m_input.clear();
 }
 

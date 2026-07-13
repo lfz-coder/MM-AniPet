@@ -2,14 +2,13 @@
  * @file    ConversationManager.h
  * @brief   会话管理器 —— 多会话存储、切换、优雅淘汰
  * @details
- * 管理多个对话线程（thread_id）的元数据：
- * - 自动保存每个会话的标题、时间戳、消息数
- * - 支持新建会话、切换会话、列出历史会话
- * - 超过阈值时按优雅加权评分淘汰旧会话
+ * MVC 角色：Model 层的辅助组件，由 DataCenter 持有。
+ * 纯数据管理（元数据 + JSON 持久化），不再直接访问 NetClient。
  *
  * 淘汰策略（Sliding Window + Score）：
  *   score = 10.0 / (days_since_access + 1) + message_count * 0.2
  *   既保留最近的活跃会话，也奖励内容丰富但有深度的对话
+ *
  * @author  AniPet Team
  * @date    2026
  */
@@ -36,21 +35,22 @@ class ConversationManager : public QObject
     Q_OBJECT
 
 public:
-    static ConversationManager *instance();
+    explicit ConversationManager(QObject *parent = nullptr);
 
     /// 加载/保存会话元数据文件
     void load(const QString &path);
     void save();
 
     // —— 会话操作 ——————————————————————————————————————
-    QString currentThreadId() const;
+    QString currentThreadId() const { return m_currentThreadId; }
+    void setCurrentThreadId(const QString &id) { m_currentThreadId = id; }
     QStringList allThreadIds() const;
     ConversationMeta meta(const QString &threadId) const;
     QList<ConversationMeta> listConversations() const;
 
-    void newConversation();                     ///< 创建新会话
-    void switchToConversation(const QString &threadId); ///< 切换到已有会话
-    void recordMessage(const QString &message, bool isUser); ///< 记录一条消息
+    void addConversation(const QString &threadId, const QString &title);
+    void switchToConversation(const QString &threadId);
+    void recordMessage(const QString &message, bool isUser);
 
     // —— 淘汰策略 ——————————————————————————————————————
     static constexpr int MAX_CONVERSATIONS = 20;
@@ -61,9 +61,6 @@ signals:
     void conversationListUpdated();
 
 private:
-    explicit ConversationManager(QObject *parent = nullptr);
-    static ConversationManager *s_instance;
-
     double scoreOf(const ConversationMeta &m) const;
 
     QList<ConversationMeta> m_conversations;

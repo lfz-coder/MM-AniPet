@@ -1,14 +1,20 @@
 /**
- * @file    BackendClient.cpp
- * @brief   LangGraph Platform API 客户端 —— 实现
+ * @file    NetClient.cpp
+ * @brief   LangGraph Platform API 客户端 —— MVC Network 层实现
  * @details
- * 通过 LangGraph Platform REST API + SSE 流式获取 agent 响应。
- * 协议：POST /runs/stream  →  SSE（Server-Sent Events）
+ * 对照参考：E:\findFriend\wChat\Client\ChatClient\network\netclient.cpp
+ *
+ * 职责：纯网络通信（HTTP POST + SSE 解析）
+ * - 不持有业务数据
+ * - 通过 emit m_dataCenter->signal() 通知 UI（对标 findFriend）
+ * - 由 DataCenter 持有和调用
+ *
  * @author  AniPet Team
  * @date    2026
  */
 
-#include "BackendClient.h"
+#include "NetClient.h"
+#include "state/DataCenter.h"
 
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -17,19 +23,9 @@
 #include <QUrl>
 
 // ============================================================================
-// 单例
+// 构造
 // ============================================================================
-BackendClient *BackendClient::s_instance = nullptr;
-
-BackendClient *BackendClient::instance()
-{
-    if (!s_instance) {
-        s_instance = new BackendClient;
-    }
-    return s_instance;
-}
-
-BackendClient::BackendClient(QObject *parent)
+NetClient::NetClient(QObject *parent)
     : QObject(parent)
 {
     // 生成纯 UUID 作为 thread_id（LangGraph 要求 UUID 格式）
@@ -39,22 +35,21 @@ BackendClient::BackendClient(QObject *parent)
 // ============================================================================
 // URL
 // ============================================================================
-void BackendClient::setBaseUrl(const QString &url)
+void NetClient::setBaseUrl(const QString &url)
 {
     m_baseUrl = url;
     while (m_baseUrl.endsWith(QLatin1Char('/')))
         m_baseUrl.chop(1);
 }
 
-void BackendClient::createNewThread()
+void NetClient::createNewThread()
 {
     cancelStream();
     m_threadId = QUuid::createUuid().toString(QUuid::WithoutBraces);
 }
 
-void BackendClient::ensureThreadCreated()
+void NetClient::ensureThreadCreated()
 {
-    // 发送一个微小的 POST 确保线程在 LangGraph 平台注册
     QJsonObject body;
     body[QStringLiteral("thread_id")] = m_threadId;
     QNetworkRequest req(QUrl(m_baseUrl + QStringLiteral("/threads")));
@@ -62,23 +57,53 @@ void BackendClient::ensureThreadCreated()
                   QStringLiteral("application/json"));
     QNetworkReply *reply = m_http.post(req,
         QJsonDocument(body).toJson(QJsonDocument::Compact));
-    // fire-and-forget（不阻塞，不等待）
     connect(reply, &QNetworkReply::finished, reply, &QNetworkReply::deleteLater);
+}
+
+// ============================================================================
+// pingHealth —— 健康检查 → emit DataCenter 信号
+// ============================================================================
+void NetClient::pingHealth()
+{
+    QNetworkRequest req(QUrl(m_baseUrl + QStringLiteral("/ok")));
+    QNetworkReply *reply = m_http.get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        bool ok = (reply->error() == QNetworkReply::NoError);
+        if (m_dataCenter)
+            emit m_dataCenter->connectionChanged(ok);   // ★ emit DataCenter 信号
+    });
 }
 
 // ============================================================================
 // cancelStream —— 取消当前 SSE 流
 // ============================================================================
-void BackendClient::resumeRun(bool approved)
+void NetClient::cancelStream()
+{
+    if (m_currentReply) {
+        m_currentReply->abort();
+        m_currentReply->deleteLater();
+        m_currentReply = nullptr;
+    }
+    m_sseBuffer.clear();
+    m_currentEvent.clear();
+    m_currentData.clear();
+    m_streaming = false;
+}
+
+// ============================================================================
+// resumeRun —— 恢复中断的审批流程
+// ============================================================================
+void NetClient::resumeRun(bool approved)
 {
     cancelStream();
 
-    // LangGraph Platform resume: POST 带 command.resume 字段
     QJsonObject body;
     body[QStringLiteral("assistant_id")] = QStringLiteral("agent");
 
     QJsonObject command;
-    command[QStringLiteral("resume")] = approved ? QJsonValue(QStringLiteral("approved")) : QJsonValue();
+    command[QStringLiteral("resume")] = approved
+        ? QJsonValue(QStringLiteral("approved")) : QJsonValue();
     body[QStringLiteral("command")] = command;
 
     QJsonObject configurable;
@@ -105,40 +130,20 @@ void BackendClient::resumeRun(bool approved)
     m_streaming = true;
 
     connect(m_currentReply, &QNetworkReply::readyRead,
-            this, &BackendClient::onReplyReadyRead);
+            this, &NetClient::onReplyReadyRead);
     connect(m_currentReply, &QNetworkReply::finished,
-            this, &BackendClient::onReplyFinished);
+            this, &NetClient::onReplyFinished);
     connect(m_currentReply, &QNetworkReply::errorOccurred, this,
             [this](QNetworkReply::NetworkError) {});
-}
-
-void BackendClient::cancelStream()
-{
-    if (m_currentReply) {
-        m_currentReply->abort();
-        m_currentReply->deleteLater();
-        m_currentReply = nullptr;
-    }
-    m_sseBuffer.clear();
-    m_currentEvent.clear();
-    m_currentData.clear();
-    m_streaming = false;
 }
 
 // ============================================================================
 // sendChatMessage —— 发送聊天消息（SSE 流式）
 // ============================================================================
-void BackendClient::sendChatMessage(const QString &message)
+void NetClient::sendChatMessage(const QString &message)
 {
-    // 取消上一个未完成的流
     cancelStream();
 
-    // 构建 LangGraph Platform 请求体
-    // POST /runs/stream
-    // Body: { "assistant_id": "agent",
-    //         "input": {"messages": [{"role":"user","content":"..."}]},
-    //         "config": {"configurable": {"thread_id": "..."}},
-    //         "stream_mode": ["messages","events"] }
     QJsonArray msgs;
     QJsonObject userMsg;
     userMsg[QStringLiteral("role")] = QStringLiteral("user");
@@ -164,7 +169,6 @@ void BackendClient::sendChatMessage(const QString &message)
     body[QStringLiteral("config")] = config;
     body[QStringLiteral("stream_mode")] = streamMode;
 
-    // 发送 POST 请求（thread 端点 = 自动持久化 + 跨轮记忆）
     ensureThreadCreated();
     QString endpoint = QStringLiteral("/threads/%1/runs/stream").arg(m_threadId);
     QNetworkRequest req(QUrl(m_baseUrl + endpoint));
@@ -179,18 +183,17 @@ void BackendClient::sendChatMessage(const QString &message)
     m_streaming = true;
 
     connect(m_currentReply, &QNetworkReply::readyRead,
-            this, &BackendClient::onReplyReadyRead);
+            this, &NetClient::onReplyReadyRead);
     connect(m_currentReply, &QNetworkReply::finished,
-            this, &BackendClient::onReplyFinished);
-    connect(m_currentReply, &QNetworkReply::errorOccurred, this, [this](QNetworkReply::NetworkError e) {
-        Q_UNUSED(e);
-    });
+            this, &NetClient::onReplyFinished);
+    connect(m_currentReply, &QNetworkReply::errorOccurred, this,
+            [this](QNetworkReply::NetworkError e) { Q_UNUSED(e); });
 }
 
 // ============================================================================
 // onReplyReadyRead —— 增量读取 SSE 数据
 // ============================================================================
-void BackendClient::onReplyReadyRead()
+void NetClient::onReplyReadyRead()
 {
     if (!m_currentReply) return;
     QByteArray chunk = m_currentReply->readAll();
@@ -200,25 +203,23 @@ void BackendClient::onReplyReadyRead()
 // ============================================================================
 // onReplyFinished —— SSE 流结束
 // ============================================================================
-void BackendClient::onReplyFinished()
+void NetClient::onReplyFinished()
 {
     if (!m_currentReply) return;
 
-    // 处理最后未完成的数据
-    if (!m_sseBuffer.isEmpty()) {
+    if (!m_sseBuffer.isEmpty())
         processSseChunk(QByteArrayLiteral("\n\n"));
-    }
 
-    // 如果有累积文本，发出 chatDone
     if (!m_accumulatedText.isEmpty()) {
-        emit chatDone(m_accumulatedText);
+        if (m_dataCenter)
+            emit m_dataCenter->chatDone(m_accumulatedText);  // ★ emit DataCenter 信号
     }
 
-    // 检查是否有错误
     if (m_currentReply->error() != QNetworkReply::NoError &&
         m_currentReply->error() != QNetworkReply::OperationCanceledError) {
         QByteArray errBody = m_currentReply->readAll();
-        emit chatError(QString::fromUtf8(errBody));
+        if (m_dataCenter)
+            emit m_dataCenter->chatError(QString::fromUtf8(errBody));
     }
 
     m_currentReply->deleteLater();
@@ -229,11 +230,10 @@ void BackendClient::onReplyFinished()
 // ============================================================================
 // processSseChunk —— SSE 增量解析
 // ============================================================================
-void BackendClient::processSseChunk(const QByteArray &chunk)
+void NetClient::processSseChunk(const QByteArray &chunk)
 {
     m_sseBuffer.append(chunk);
 
-    // 按 \r\n\r\n 分割完整事件（HTTP SSE 标准）
     while (true) {
         int idx = m_sseBuffer.indexOf("\r\n\r\n");
         if (idx < 0) break;
@@ -241,19 +241,17 @@ void BackendClient::processSseChunk(const QByteArray &chunk)
         QByteArray eventBlock = m_sseBuffer.left(idx);
         m_sseBuffer.remove(0, idx + 4);
 
-        // 解析 event: 和 data: 字段
         QString eventType;
         QString dataContent;
 
         const QList<QByteArray> lines = eventBlock.split('\n');
         for (const QByteArray &rawLine : lines) {
             QByteArray line = rawLine;
-            if (line.endsWith('\r'))
-                line.chop(1);
+            if (line.endsWith('\r')) line.chop(1);
 
-            if (line.startsWith("event:")) {
+            if (line.startsWith("event:"))
                 eventType = QString::fromUtf8(line.mid(6)).trimmed();
-            } else if (line.startsWith("data:")) {
+            else if (line.startsWith("data:")) {
                 QByteArray d = line.mid(5);
                 if (d.startsWith(' ')) d.remove(0, 1);
                 if (!dataContent.isEmpty())
@@ -262,28 +260,21 @@ void BackendClient::processSseChunk(const QByteArray &chunk)
             }
         }
 
-        if (!eventType.isEmpty() || !dataContent.isEmpty()) {
+        if (!eventType.isEmpty() || !dataContent.isEmpty())
             processSseEvent(eventType, dataContent);
-        }
     }
 }
 
 // ============================================================================
-// processSseEvent —— 分发 SSE 事件
+// processSseEvent —— 分发 SSE 事件 → emit DataCenter 信号（对标 findFriend）
 // ============================================================================
-void BackendClient::processSseEvent(const QString &eventType, const QString &data)
+void NetClient::processSseEvent(const QString &eventType, const QString &data)
 {
-    // ── metadata: 忽略（run_id 等信息） ────────────────────
-    if (eventType == QStringLiteral("metadata")) {
-        return;
-    }
+    // ── metadata / messages/metadata: 忽略 ───────────────
+    if (eventType == QStringLiteral("metadata")) return;
+    if (eventType.startsWith(QStringLiteral("messages/metadata"))) return;
 
-    // ── messages/metadata: 模型元数据，忽略 ─────────────────
-    if (eventType.startsWith(QStringLiteral("messages/metadata"))) {
-        return;
-    }
-
-    // ── messages/partial: 只取文本 token（工具调用由 events/* 统一处理，避免重复）──
+    // ── messages/partial: 流式 token ──────────────────────
     if (eventType == QStringLiteral("messages/partial")) {
         QJsonParseError err;
         QJsonDocument doc = QJsonDocument::fromJson(data.toUtf8(), &err);
@@ -296,9 +287,9 @@ void BackendClient::processSseEvent(const QString &eventType, const QString &dat
         QString content = msg.value(QStringLiteral("content")).toString();
         if (!content.isEmpty()) {
             m_accumulatedText = content;
-            emit chatTokenReceived(content);
+            if (m_dataCenter)
+                emit m_dataCenter->chatTokenReceived(content);  // ★ emit DataCenter 信号
         }
-        // 工具调用统一由 events/* 处理，这里不再重复 emit
         return;
     }
 
@@ -314,12 +305,14 @@ void BackendClient::processSseEvent(const QString &eventType, const QString &dat
             QString content = msg.value(QStringLiteral("content")).toString();
             if (!content.isEmpty()) {
                 m_accumulatedText = content;
-                emit chatDone(content);
+                if (m_dataCenter)
+                    emit m_dataCenter->chatDone(content);  // ★ emit DataCenter 信号
                 return;
             }
         }
         if (!m_accumulatedText.isEmpty()) {
-            emit chatDone(m_accumulatedText);
+            if (m_dataCenter)
+                emit m_dataCenter->chatDone(m_accumulatedText);
         }
         return;
     }
@@ -328,21 +321,25 @@ void BackendClient::processSseEvent(const QString &eventType, const QString &dat
     if (eventType == QStringLiteral("interrupt")) {
         QJsonParseError err;
         QJsonDocument doc = QJsonDocument::fromJson(data.toUtf8(), &err);
-        QJsonObject obj = err.error == QJsonParseError::NoError ? doc.object() : QJsonObject();
+        QJsonObject obj = err.error == QJsonParseError::NoError
+                              ? doc.object() : QJsonObject();
         QJsonObject evtData;
-        // 提取中断信息
         QString interruptId = obj.value(QStringLiteral("id")).toString();
-        if (interruptId.isEmpty()) interruptId = QStringLiteral("approve-%1").arg(m_threadId);
-        // 从中断数据中提取工具名和参数
+        if (interruptId.isEmpty())
+            interruptId = QStringLiteral("approve-%1").arg(m_threadId);
         QJsonValue interruptValue = obj.value(QStringLiteral("value"));
         QString toolInfo;
-        if (!interruptValue.isUndefined()) {
-            toolInfo = QJsonDocument(interruptValue.toObject()).toJson(QJsonDocument::Compact);
-        }
+        if (!interruptValue.isUndefined())
+            toolInfo = QJsonDocument(interruptValue.toObject())
+                           .toJson(QJsonDocument::Compact);
         evtData[QStringLiteral("approval_id")] = interruptId;
-        evtData[QStringLiteral("tool")] = obj.value(QStringLiteral("name")).toString(QStringLiteral("tool_approval"));
+        evtData[QStringLiteral("tool")] =
+            obj.value(QStringLiteral("name"))
+                .toString(QStringLiteral("tool_approval"));
         evtData[QStringLiteral("params")] = toolInfo;
-        emit agentEvent(QStringLiteral("agent_confirm_required"), evtData);
+        if (m_dataCenter)
+            emit m_dataCenter->agentEvent(
+                QStringLiteral("agent_confirm_required"), evtData);
         return;
     }
 
@@ -357,7 +354,9 @@ void BackendClient::processSseEvent(const QString &eventType, const QString &dat
         QString toolName = evt.value(QStringLiteral("name")).toString();
 
         if (eventName == QStringLiteral("on_chat_model_start")) {
-            emit agentEvent(QStringLiteral("agent_think"), QJsonObject());
+            if (m_dataCenter)
+                emit m_dataCenter->agentEvent(
+                    QStringLiteral("agent_think"), QJsonObject());
         } else if (eventName == QStringLiteral("on_tool_start")) {
             QJsonObject d;
             d[QStringLiteral("tool")] = toolName;
@@ -365,23 +364,26 @@ void BackendClient::processSseEvent(const QString &eventType, const QString &dat
                                     .value(QStringLiteral("input")).toObject();
             d[QStringLiteral("params")] = QString::fromUtf8(
                 QJsonDocument(inputData).toJson(QJsonDocument::Compact));
-            emit agentEvent(QStringLiteral("agent_executing"), d);
+            if (m_dataCenter)
+                emit m_dataCenter->agentEvent(
+                    QStringLiteral("agent_executing"), d);
         } else if (eventName == QStringLiteral("on_tool_end")) {
             QJsonObject d;
             d[QStringLiteral("tool")] = toolName;
             QString output = evt.value(QStringLiteral("data")).toObject()
                              .value(QStringLiteral("output")).toString();
             d[QStringLiteral("result")] = output.left(200);
-            emit agentEvent(QStringLiteral("agent_executed"), d);
+            if (m_dataCenter)
+                emit m_dataCenter->agentEvent(
+                    QStringLiteral("agent_executed"), d);
         }
         return;
     }
 
     // ── error ─────────────────────────────────────────────
     if (eventType == QStringLiteral("error")) {
-        emit chatError(data);
+        if (m_dataCenter)
+            emit m_dataCenter->chatError(data);
         return;
     }
-
-    // 未知事件 — 安全忽略
 }

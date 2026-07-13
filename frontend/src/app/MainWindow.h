@@ -1,18 +1,31 @@
+/**
+ * @file    MainWindow.h
+ * @brief   AniPet 桌面宠物主窗口 —— MVC 架构中的组装层
+ * @details
+ * MainWindow 不再是"上帝对象"，只负责：
+ * 1. 组装 UI 组件（PetWidget + ControlPanel）
+ * 2. 连接 View 信号 ↔ DataCenter（Model）信号
+ * 3. 托盘图标管理
+ * 4. 窗口淡入淡出动画
+ *
+ * 所有业务逻辑（网络、状态、会话）统一走 DataCenter。
+ * 对照参考：E:\findFriend\wChat\Client\ChatClient\mainwidget.h
+ *
+ * @author  AniPet Team
+ * @date    2026
+ */
+
 #pragma once
 
 #include <QWidget>
 #include <QSystemTrayIcon>
-#include <QTimer>
-#include <QNetworkAccessManager>
-#include "pet/PetWidget.h"
-#include "ui/ControlPanel.h"
-#include "network/BackendClient.h"
-#include "audio/SpeechPlayer.h"
-#include "state/PetStatus.h"
-#include "audio/VoiceManager.h"
-#include "state/ConversationManager.h"
 #include <QGraphicsOpacityEffect>
 #include <QPropertyAnimation>
+
+#include "pet/PetWidget.h"
+#include "ui/ControlPanel.h"
+#include "audio/SpeechPlayer.h"
+#include "audio/VoiceManager.h"
 
 class MainWindow : public QWidget
 {
@@ -25,40 +38,28 @@ public:
 protected:
     void closeEvent(QCloseEvent *event) override;
 
-private slots:
-    void onChatToken(const QString &token);
-    void onChatDone(const QString &fullText);
-    void onChatError(const QString &error);
-    void checkConnection();
-
 private:
     void showPanel(int tab);
     void setupTray();
     void setupConnections();
-    void loadLocalConfig();
-    void updateConnectionStatus(bool connected);
+    void initDataCenter();
+    void loadSpineFromConfig();
 
-    // 会话管理
-    void onNewConversation();
-    void onSwitchConversation(int index);
-    void refreshConversationList();
+    void fadeInWindow();
+    void fadeOutAndClose();
 
+    // ── UI 组件（MainWindow 直接持有）────────────────────
     PetWidget m_pet;
     ControlPanel m_panel;
     QSystemTrayIcon m_tray;
     SpeechPlayer m_speech;
-    PetStatus m_petStatus;
     VoiceManager m_voiceManager;
 
-    QNetworkAccessManager m_healthHttp;   ///< 健康检查 HTTP
-    QTimer m_healthTimer;                 ///< 定时健康检查
-    bool m_connected = false;
+    // ── 动画 ─────────────────────────────────────────────
+    QGraphicsOpacityEffect *m_windowOpacity = nullptr;
+    QPropertyAnimation *m_fadeAnim = nullptr;
 
+    // ── 缓存（配置相关）─────────────────────────────────
     QString m_petName = QStringLiteral("小咪");
     QString m_spinePath;
-
-    QGraphicsOpacityEffect *m_windowOpacity = nullptr;  ///< 窗口淡入淡出效果
-    QPropertyAnimation *m_fadeAnim = nullptr;            ///< 窗口透明度动画
-    void fadeInWindow();                                 ///< 窗口淡入
-    void fadeOutAndClose();                              ///< 窗口淡出后关闭
 };

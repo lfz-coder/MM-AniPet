@@ -2,6 +2,7 @@
  * @file    KnowledgeWindow.cpp — 知识库管理窗口（Cream Latte 风格）
  */
 #include "KnowledgeWindow.h"
+#include "state/DataCenter.h"
 #include "util/ThemeConstants.h"
 
 #include <QCloseEvent>
@@ -210,7 +211,7 @@ void KnowledgeWindow::uploadFiles()
     for (const auto &f : files) addPendingFile(f);
     QString cmd = QStringLiteral("/import");
     for (const auto &f : files) cmd += QStringLiteral(" \"") + f + QStringLiteral("\"");
-    emit chatCommandRequested(cmd);
+    DataCenter::instance()->sendChatMessageAsync(cmd);
     showStatus(QStringLiteral("✅ 已提交 %1 个文件").arg(files.size()),
                Theme::kSuccess);
 }
@@ -221,7 +222,7 @@ void KnowledgeWindow::importUrl()
     if (url.isEmpty()) return;
     addPendingFile(url);
     m_urlInput.clear();
-    emit chatCommandRequested(QStringLiteral("/import \"") + url + QStringLiteral("\""));
+    DataCenter::instance()->sendChatMessageAsync(QStringLiteral("/import \"") + url + QStringLiteral("\""));
     showStatus(QStringLiteral("✅ 已提交 URL"), Theme::kSuccess);
 }
 
@@ -229,7 +230,7 @@ void KnowledgeWindow::searchKnowledge()
 {
     QString query = m_searchInput.text().trimmed();
     if (query.isEmpty()) return;
-    emit chatCommandRequested(QStringLiteral("搜索知识库：%1").arg(query));
+    DataCenter::instance()->sendChatMessageAsync(QStringLiteral("搜索知识库：%1").arg(query));
     showStatus(QStringLiteral("已发送到对话"), Theme::kTextMuted);
 }
 

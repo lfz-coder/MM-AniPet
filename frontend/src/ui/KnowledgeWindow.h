@@ -39,10 +39,6 @@ class KnowledgeWindow : public QWidget
 public:
     explicit KnowledgeWindow(QWidget *parent = nullptr);
 
-signals:
-    /// 请求通过聊天发送命令（如 /import）
-    void chatCommandRequested(const QString &command);
-
 private slots:
     void uploadFiles();          ///< 选择文件并上传
     void importUrl();            ///< 导入 URL

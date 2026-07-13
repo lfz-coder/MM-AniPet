@@ -1,10 +1,15 @@
 /**
  * @file    ConversationManager.cpp
- * @brief   会话管理器 —— 实现
+ * @brief   会话管理器 —— 纯数据管理实现
+ * @details
+ * 由 DataCenter 持有和调用，不再直接访问 NetClient。
+ * 职责：会话元数据 CRUD + JSON 持久化 + 淘汰策略。
+ *
+ * @author  AniPet Team
+ * @date    2026
  */
 
 #include "state/ConversationManager.h"
-#include "network/BackendClient.h"
 
 #include <QFile>
 #include <QJsonDocument>
@@ -12,17 +17,8 @@
 #include <QCoreApplication>
 #include <algorithm>
 
-ConversationManager *ConversationManager::s_instance = nullptr;
-
-ConversationManager *ConversationManager::instance()
-{
-    if (!s_instance) s_instance = new ConversationManager;
-    return s_instance;
-}
-
 ConversationManager::ConversationManager(QObject *parent) : QObject(parent)
 {
-    m_currentThreadId = BackendClient::instance()->threadId();
 }
 
 // ── 持久化 ——————————————————————————————————————————————————
@@ -72,11 +68,6 @@ void ConversationManager::save()
 }
 
 // ── 会话操作 ———————————————————————————————————————————————
-QString ConversationManager::currentThreadId() const
-{
-    return m_currentThreadId;
-}
-
 QStringList ConversationManager::allThreadIds() const
 {
     QStringList ids;
@@ -96,24 +87,18 @@ QList<ConversationMeta> ConversationManager::listConversations() const
     return m_conversations;
 }
 
-void ConversationManager::newConversation()
+void ConversationManager::addConversation(const QString &threadId,
+                                           const QString &title)
 {
-    // 保存当前会话（如果已有消息）
-    if (!m_currentThreadId.isEmpty()) save();
-
-    // 创建新线程
-    BackendClient::instance()->createNewThread();
-    m_currentThreadId = BackendClient::instance()->threadId();
-
     ConversationMeta meta;
-    meta.threadId = m_currentThreadId;
+    meta.threadId = threadId;
     meta.createdAt = QDateTime::currentDateTime();
     meta.lastAccessedAt = QDateTime::currentDateTime();
-    meta.title = QStringLiteral("新对话");
+    meta.title = title.isEmpty() ? QStringLiteral("新对话") : title;
     m_conversations.prepend(meta);
 
     save();
-    emit conversationChanged(m_currentThreadId, meta.title);
+    emit conversationChanged(threadId, meta.title);
     emit conversationListUpdated();
 }
 
@@ -129,11 +114,6 @@ void ConversationManager::switchToConversation(const QString &threadId)
         }
     }
 
-    // 切换线程（直接改内部 ID — 简单但有效）
-    auto *be = BackendClient::instance();
-    be->cancelStream();
-    // 通过 createNewThread + 手动设置 threadId 方式切换
-    // 注：LangGraph 平台会自动从 thread state 恢复历史消息
     m_currentThreadId = threadId;
 
     save();
@@ -196,7 +176,9 @@ void ConversationManager::pruneIfNeeded()
     for (int i = 0; i < toRemove && i < scored.size(); ++i) {
         m_conversations.erase(
             std::remove_if(m_conversations.begin(), m_conversations.end(),
-                [&](const ConversationMeta &m) { return m.threadId == scored[i].second; }),
+                [&](const ConversationMeta &m) {
+                    return m.threadId == scored[i].second;
+                }),
             m_conversations.end());
     }
 

@@ -30,13 +30,6 @@ public:
     void setConversationList(const QStringList &titles, int currentIndex);
     void setConversationTitle(const QString &title);
 
-signals:
-    void messageSent(const QString &message);
-    void approvalApproved(const QString &approvalId);
-    void approvalRejected(const QString &approvalId);
-    void newConversationRequested();
-    void switchConversationRequested(int index);
-
 protected:
     void closeEvent(QCloseEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;

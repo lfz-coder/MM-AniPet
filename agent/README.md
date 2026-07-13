@@ -1,11 +1,37 @@
-# AniPet Agent v1.0
+# AniPet Agent v1.2
 
 基于 LangChain `create_agent` + LangGraph 的桌面 AI 宠物助手——一只可以聊天、操控电脑、检索知识的猫耳娘。
 
-## 架构总览
+> **外层架构文档**: [../README.md](../README.md) — 全栈架构图 + 全链路通信流程 + 代码路径索引
+
+---
+
+## 目录
+
+1. [架构总览](#1-架构总览)
+2. [快速开始](#2-快速开始)
+3. [设计决策](#3-设计决策)
+4. [工具体系](#4-工具体系)
+5. [全流程详解一：统一 Agent 入口 — 从输入到输出](#5-全流程详解一统一-agent-入口--从输入到输出)
+6. [全流程详解二：中间件执行链的 5 个阶段](#6-全流程详解二中间件执行链的-5-个阶段)
+7. [全流程详解三：RAG 查询 — 6 节点增强流水线](#7-全流程详解三rag-查询--6-节点增强流水线)
+8. [全流程详解四：RAG 摄入 — 8 节点处理流水线](#8-全流程详解四rag-摄入--8-节点处理流水线)
+9. [全流程详解五：安全沙箱 — 三级防护体系](#9-全流程详解五安全沙箱--三级防护体系)
+10. [全流程详解六：死循环治理 + 自愈修复](#10-全流程详解六死循环治理--自愈修复)
+11. [全流程详解七：HITL 人机审批](#11-全流程详解七hitl-人机审批)
+12. [全流程详解八：执行模式子图](#12-全流程详解八执行模式子图)
+13. [关键模块](#13-关键模块)
+14. [项目结构](#14-项目结构)
+15. [持久化](#15-持久化)
+16. [配置](#16-配置)
+17. [技术栈](#17-技术栈)
+
+---
+
+## 1. 架构总览
 
 ```
-用户输入
+用户输入 (来自前端 SSE)
   │
   ▼
 ┌────────────────────────────────────────────────────────────────┐
@@ -14,12 +40,12 @@
 │  System Prompt（猫娘人格 + CoT 强制 + Few-shot 示例）             │
 │       │                                                          │
 │       ▼                                                          │
-│  Middleware Chain（before_model → after_model → wrap_tool_call） │
+│  Middleware Chain（10 个中间件，before/after/wrap 三类钩子）       │
 │       │                                                          │
 │       ▼                                                          │
-│  model ── 无 tool_calls ──▶ 猫娘直接回复（闲聊）                 │
+│  model ── 无 tool_calls ──▶ 猫娘直接回复（闲聊）→ END            │
 │    │                                                             │
-│    └── 有 tool_calls ──▶ tools（并发执行）                       │
+│    └── 有 tool_calls ──▶ 安全审查 → tools（并发执行）             │
 │                              │                                   │
 │       ┌──────────────────────┼──────────────────────┐           │
 │       ▼                      ▼                       ▼           │
@@ -39,12 +65,14 @@
 
 ---
 
-## 快速开始
+## 2. 快速开始
 
 ### 环境要求
 
 - Python >= 3.10
 - Windows（桌面自动化依赖 `pyautogui`、`psutil`）
+- Redis Stack（RAG 稠密检索）
+- PostgreSQL + pgvector（RAG 持久化）
 
 ### 1. 安装
 
@@ -60,6 +88,9 @@ pip install -e ".[dev]"
 ```env
 DEEPSEEK_API_KEY=sk-your-key
 DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
+DATABASE_URL=postgresql://user:pass@localhost:5432/anipet
+REDIS_URL=redis://localhost:6379
+HF_ENDPOINT=https://hf-mirror.com
 LANGSMITH_API_KEY=lsv2_xxx    # 可选，用于 tracing
 ```
 
@@ -133,7 +164,7 @@ PYTHONPATH="src" pytest tests/ -v
 
 ---
 
-## 设计决策
+## 3. 设计决策
 
 ### 决策 1：统一 Agent + 工具分发
 
@@ -175,7 +206,7 @@ blocked → 高危操作，直接拒绝
 
 ---
 
-## 工具体系
+## 4. 工具体系
 
 ### 工具全景（24个）
 
@@ -268,7 +299,926 @@ async def my_tool(param: str) -> str:
 
 ---
 
-## 项目结构
+## 5. 全流程详解一：统一 Agent 入口 — 从输入到输出
+
+这是 Agent 处理每次用户消息的**顶层流程图**。
+
+```
+═══════════════════════════════════════════════════════════════════════════════
+Agent 收到 POST /runs/stream → agent_graph → SSE 流式返回
+═══════════════════════════════════════════════════════════════════════════════
+
+[Step 1] 入口 — create_agent
+─────────────────────────────
+agent_graph = create_agent(...)  [graphs/agent_graph.py:333-354]
+
+  编译时:
+    ① 收集 24 个工具:
+       _collect_all_tools()  [agent_graph.py:180-199]
+       ├── get_all_tools()       → 19 个原子工具
+       └── get_subgraph_tools()  →  5 个子图工具
+
+    ② 构建系统提示词:
+       _build_system_prompt()  [agent_graph.py:252-278]
+       AGENT_SYSTEM_PROMPT  [agent_graph.py:58-173]
+       ├── 猫娘人格设定（清雅温润、短句留白、禁用表情）
+       ├── CoT 强制思考规则
+       ├── 5 正确 + 3 错误 Few-shot 示例
+       └── 行为准则（安全约束、工具选择优先级）
+
+    ③ 构建 HITL 配置:
+       _build_interrupt_on()  [agent_graph.py:206-228]
+       ├── TOOL_RISK 表 → 映射 auto/confirm/blocked → interrupt_on
+       └── MCP 未知工具 → 默认 True（保守策略）
+
+    ④ 注册 10 个中间件:
+       middleware=[Summary, ToolRetrieval, AgentTrace, LoopDefense,
+                  ErrorRecovery, HumanInTheLoop, SafetyPreFilter,
+                  ToolGuard, Emotion]
+
+[Step 2] 运行时 — 用户消息到达
+─────────────────────────────────
+LangGraph Platform 接收 POST /runs/stream
+  → 根据 thread_id 从 checkpointer 恢复 AniPetState
+  → 合并新消息到 messages 列表
+  → 调用 agent_graph.astream(input, config)
+
+[Step 3] before_model 阶段
+─────────────────────────────
+  SummaryMiddleware.before_model()
+    → 对话超过 4 轮 → LLM 摘要旧消息 → trim 上下文
+
+  ToolRetrievalMiddleware.before_model()
+    → RAG 语义检索: 用户意图 → 从 24 个工具中匹配最相关 ~8 个
+    → 写入 state._active_tools
+
+  AgentTraceMiddleware.before_model()
+    → 检查/更新 token 预算 → 记录步数
+
+  LoopDefenseMiddleware.before_model()
+    → 步数预算检查 → 哈希去重检查 → 模式匹配
+
+[Step 4] LLM 推理
+───────────────────
+model.invoke(messages) → DeepSeek Chat, temperature=0.3
+
+  情况 A: content 有文本, tool_calls 为空
+    → 猫娘直接回复（闲聊模式）
+    → 跳过工具执行 → after_model → END
+
+  情况 B: content 有思考, tool_calls 非空
+    → 进入 after_model 安全审查
+
+[Step 5] after_model 阶段（反向执行）
+───────────────────────────────────────
+注册顺序: [..., HITL, Safety, ToolGuard, Emotion]
+反向执行: Emotion → ToolGuard → Safety → HITL → ErrorRecovery → LoopDefense → AgentTrace
+
+  详见第 6 章「中间件执行链」
+
+[Step 6] 工具执行
+───────────────────
+  ToolNode 并发执行所有 tool_calls:
+    ├── 原子工具 → @tool 装饰函数直接执行
+    ├── 子图工具 → LangGraph 子图 ainvoke()
+    └── MCP 工具 → MCP Adapter 转发
+
+  执行结果 → ToolMessage 列表 → 追加到 messages
+
+[Step 7] LLM 继续推理
+───────────────────────
+  model.invoke(messages + tool_results)
+  → 分析工具输出
+  → 决定: 继续调更多工具 / 生成最终回复
+
+[Step 8] 循环直到
+───────────────────
+  LLM 不再返回 tool_calls → 自然语言回复 → END
+  或 达到步数上限 → 强制终止
+
+═══════════════════════════════════════════════════════════════════════════════
+                    一轮 Agent 推理完成 — SSE 流已推送所有事件
+═══════════════════════════════════════════════════════════════════════════════
+```
+
+---
+
+## 6. 全流程详解二：中间件执行链的 5 个阶段
+
+```
+═══════════════════════════════════════════════════════════════════════════════
+Agent 中间件执行链 — 10 个中间件 × 3 类钩子 × 5 个阶段
+═══════════════════════════════════════════════════════════════════════════════
+
+代码位置: [graphs/agent_graph.py:333-354]
+
+┌─ Phase 1: before_model（正序执行）─────────────────────────────────────┐
+│                                                                        │
+│  ① SummaryMiddleware  [middleware/summary.py]                          │
+│     ├── messages 数量 ≤ 4 轮 → 跳过                                    │
+│     └── messages 数量 > 4 轮                                           │
+│           ├── 最近 4 轮保留原文                                         │
+│           ├── 更早轮次 → LLM 生成摘要 (~1-2 句/轮)                      │
+│           ├── 合并摘要 → trim_to_token_limit(MAX_CONTEXT_TOKENS)        │
+│           └── 注入 SystemMessage("此前对话摘要: ...")                    │
+│                                                                        │
+│  ② ToolRetrievalMiddleware  [middleware/tool_retrieval.py]             │
+│     ├── 提取用户最新消息 + 意图                                         │
+│     ├── m3e-base 向量化 → BGE-M3 工具检索器                            │
+│     │   每个工具: name + description + usage_scenarios → 向量          │
+│     │   用户意图 → 向量 → Redis HNSW 语义搜索 → top-K 工具             │
+│     ├── 安全检查移除 blocked 工具                                       │
+│     └── 结果写入 state._active_tools (约 8-12 个)                       │
+│                                                                        │
+│  ③ AgentTraceMiddleware  [middleware/trace.py]                         │
+│     ├── 首次调用: 初始化 token 预算 (_trace_token_budget_remaining)     │
+│     ├── 每步: 递减预算 + 记录 _trace_records                           │
+│     └── 预算耗尽 → 注入 SystemMessage 提醒                             │
+│                                                                        │
+│  ④ LoopDefenseMiddleware  [middleware/loop_defense.py]                 │
+│     ├── _step_count += 1                                               │
+│     ├── 步数检查: ≥ 50 → 温和提醒 / ≥ 60 → 强制终止                    │
+│     ├── 哈希去重: (tool_name, args_hash) 连续≥3 → stuck_level += 1    │
+│     └── 模式匹配: 文本/工具模式检测                                     │
+│                                                                        │
+│                          ↓                                             │
+│                   [LLM 推理]                                            │
+│                          ↓                                             │
+└────────────────────────────────────────────────────────────────────────┘
+
+┌─ Phase 2: after_model（反向执行）──────────────────────────────────────┐
+│  注册顺序: [..., HITL, SafetyPreFilter, ToolGuard, Emotion]            │
+│  反向执行: Emotion → ToolGuard → SafetyPreFilter → HITL → ...          │
+│                                                                        │
+│  ⑤ EmotionMiddleware  [middleware/emotion.py]                          │
+│     ├── 解析 AI 回复文本 → LLM 情感分类                                │
+│     ├── emotion_rules.py 规则匹配                                      │
+│     └── 写入 state["emotion"] → SSE 事件 → 前端选贴纸动画              │
+│                                                                        │
+│  ⑥ ToolGuardMiddleware  [middleware/tool_guard.py]                     │
+│     ├── 对每个 tool_call 执行 Pydantic 二次校验                         │
+│     ├── Schema 检查: 类型/范围/必填字段                                 │
+│     ├── 路径参数: 安全检查 (路径穿越/黑名单)                             │
+│     └── 校验失败 → 注入 error ToolMessage (LLM 修正)                    │
+│                                                                        │
+│  ⑦ SafetyPreFilterMiddleware  [middleware/safety_filter.py]            │
+│     ├── 查询 TOOL_RISK 表                                              │
+│     ├── blocked 级 → 硬拦截: 注入 error ToolMessage                    │
+│     └── confirm/auto 级 → 原样放行                                     │
+│                                                                        │
+│  ⑧ HumanInTheLoopMiddleware (官方)                                     │
+│     ├── 查询 interrupt_on[tool_name]                                   │
+│     ├── True → interrupt() → 暂停执行 → 等待 approve/edit/reject       │
+│     └── False → 直接放行                                               │
+│                                                                        │
+│  ⑨ ErrorRecoveryMiddleware  [middleware/error_recovery.py]             │
+│     ├── 检测本轮是否有工具执行错误                                       │
+│     ├── 构建结构化错误反馈 {error_type, tool, message, suggestion}      │
+│     └── 注入 SystemMessage → LLM 收到错误反馈 → 制定修正策略            │
+│                                                                        │
+│  ⑩ LoopDefenseMiddleware (after_model 阶段)                            │
+│     ├── 记录本轮执行结果                                                │
+│     ├── 更新哈希去重集合                                                │
+│     └── 更新语义相似度跟踪                                              │
+│                                                                        │
+└────────────────────────────────────────────────────────────────────────┘
+
+┌─ Phase 3: wrap_tool_call（嵌套包装）───────────────────────────────────┐
+│  嵌套结构（括号=内层先执行):                                             │
+│    AgentTrace( LoopDefense( ErrorRecovery( ToolGuard( handler ) ) ) )  │
+│                                                                        │
+│  ToolGuard:  最后一次参数快照校验                                       │
+│  ErrorRecovery: 捕获工具异常 → 构建修复反馈 → 返回给 LLM                 │
+│  LoopDefense: 记录耗时 + 输出哈希 + 模式匹配                             │
+│  AgentTrace:  记录工具名 + 耗时 + token 消耗                            │
+└────────────────────────────────────────────────────────────────────────┘
+
+┌─ Phase 4: after_agent（Agent 完成一轮后）──────────────────────────────┐
+│  SummaryMiddleware.after_agent():                                       │
+│    → 保存本轮摘要到 InMemoryStore                                       │
+│    → 跨 thread 共享 (进程级)                                            │
+└────────────────────────────────────────────────────────────────────────┘
+
+═══════════════════════════════════════════════════════════════════════════════
+                        中间件链一次完整执行结束 — 返回 Phase 1
+═══════════════════════════════════════════════════════════════════════════════
+```
+
+---
+
+## 7. 全流程详解三：RAG 查询 — 6 节点增强流水线
+
+```
+═══════════════════════════════════════════════════════════════════════════════
+query_knowledge_base 工具 → rag_graph 子图 (6 节点) → 结构化回答
+═══════════════════════════════════════════════════════════════════════════════
+
+代码入口: [graphs/rag_graph.py]
+
+用户问题: "项目文档里的部署步骤是什么？"
+  │
+  ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Node 1: analyze_query     [node/rag_query/rewrite_query.py] │
+│                                                              │
+│ ① 查询类型分类: precise（精确查找）                            │
+│ ② 关键词提取: ["部署", "步骤", "项目文档"]                    │
+│ ③ step-back 抽象: "部署配置有哪些？"（扩大检索面）             │
+└──────────────────────┬───────────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Node 2: hyde              [node/rag_query/hyde.py]           │
+│                                                              │
+│ 动态触发策略:                                                 │
+│   precise 长查询 → 跳过 HyDE（不需要假设文档桥接）             │
+│   短查询/关键词 → LLM 生成假设答案 → 用假设答案做稠密检索锚点   │
+└──────────────────────┬───────────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Node 3: retrieve           [node/rag_query/retrieve.py]      │
+│          ★ 核心: rag/retriever.py                             │
+│                                                              │
+│ 自适应查询分类 → 确定融合权重:                                  │
+│   precise: dense=0.20, sparse=0.80                           │
+│                                                              │
+│ 稠密检索 (Redis HNSW):                                       │
+│   查询向量化 (m3e-base, 768维) → HNSW 近似最近邻 → 20 候选    │
+│                                                              │
+│ 稀疏检索 (PostgreSQL tsquery):                               │
+│   tsquery: '部署 & 步骤 & 项目 & 文档'                        │
+│   → ts_rank 相关性评分 (GIN 索引) → 20 候选                   │
+│                                                              │
+│ 加权 RRF 融合 (k=60):                                        │
+│   RRF = Σ w_i / (k + rank_i)                                 │
+│   → Top-15 候选 chunk                                        │
+└──────────────────────┬───────────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Node 4: rerank             [node/rag_query/rerank.py]        │
+│          ★ 核心: rag/reranker.py (v2 动态阈值)                │
+│                                                              │
+│ ① Cross-Encoder (BGE-Reranker-v2-m3) 对 15 候选打分          │
+│                                                              │
+│ ② ★ v2 动态阈值选择:                                         │
+│    max_score = 0.92                                          │
+│    threshold = 0.92 × 0.5 = 0.46                            │
+│    selected = 所有 score ≥ 0.46 的 chunk → 7 个通过          │
+│                                                              │
+│ ③ 兜底逻辑:                                                  │
+│    if len(selected) < min_k(3) → 取 top 3                    │
+│    if len(selected) > max_k(12) → 截断至 12                  │
+└──────────────────────┬───────────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Node 5: compress           [node/rag_query/compress.py]      │
+│          ★ 核心: rag/compressor.py                            │
+│                                                              │
+│ ① 语义去重 (SequenceMatcher):                                │
+│    相邻 chunk 相似度 > 0.85 → 删除重复                        │
+│                                                              │
+│ ② 分数感知截断:                                               │
+│    按 rerank_score 降序 → 累加 token 数                      │
+│    → 达到 4000 token 预算时截断                               │
+│    优先保留高分 chunk                                         │
+│                                                              │
+│ ③ 来源标注:                                                  │
+│    "【来源: 项目部署文档.md, 第3章】"                          │
+└──────────────────────┬───────────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Node 6: generate_rag       [node/rag_query/generate_rag.py]  │
+│                                                              │
+│ LLM 生成结构化回答:                                           │
+│   ## 回答                                                    │
+│   部署步骤如下: ...                                           │
+│                                                              │
+│   ## 来源                                                    │
+│   - 项目部署文档.md, 第3章                                    │
+│   - README.md, 快速开始部分                                   │
+└──────────────────────────────────────────────────────────────┘
+
+═══════════════════════════════════════════════════════════════════════════════
+                    RAG 查询完成 — 6 节点耗时约 1-2 秒
+═══════════════════════════════════════════════════════════════════════════════
+```
+
+**策略对照：**
+
+| 策略 | 解决的问题 | 参照 |
+|------|-----------|------|
+| **查询分析**（分类+拆解+关键词） | 口语→精确检索词，复合→子查询链 | Google Query Understanding |
+| **自适应查询分类** | 语义型/精确型需要不同的融合权重 | Elasticsearch 混合搜索 |
+| **RRF 融合** | 稠密/稀疏分数量纲不同 | Elasticsearch 8.x / Vespa |
+| **HyDE** | 短查询与长文档的向量空间鸿沟 | Gao et al. 2022 |
+| **动态阈值重排序（v2）** | 固定 top-k 太小浪费/太大噪音 | Cross-Encoder + 自适应阈值 |
+| **语义去重** | 重叠分块导致近似重复 | Anthropic Contextual RAG |
+| **分数感知截断** | 简单截断丢掉高分 chunk | LLMLingua |
+
+---
+
+## 8. 全流程详解四：RAG 摄入 — 8 节点处理流水线
+
+```
+═══════════════════════════════════════════════════════════════════════════════
+ingest_documents 工具 → rag_ingest_graph 子图 (8 节点) → 文档可检索
+═══════════════════════════════════════════════════════════════════════════════
+
+代码入口: [graphs/rag_ingest_graph.py]
+
+文件输入: PDF / Word / Markdown / TXT / URL / 图片
+  │
+  ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Node 1: parse       [node/rag_ingest/parse_doc.py]          │
+│          ★ 核心: rag/parser.py                                │
+│                                                              │
+│ 引擎选择 (按扩展名):                                          │
+│   .pdf  → PyMuPDF(主) + pdfplumber(表格)                     │
+│           文本<50字 → 渲染为图像 → OCR(扫描版回退)            │
+│   .docx → python-docx                                        │
+│   .md   → UTF-8 直接读取                                     │
+│   .txt  → 自动编码检测 (UTF-8/GBK/Latin-1)                   │
+│   URL   → httpx 异步抓取 + html2text 转 Markdown              │
+│   图片  → OCR 直接提取                                       │
+└──────────────────────┬───────────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Node 2: preprocess  [node/rag_ingest/preprocess_doc.py]     │
+│          ★ 核心: rag/preprocessor.py (九步清洗管道)           │
+│                                                              │
+│ ① 控制字符过滤 (保留换行/制表符)                               │
+│ ② 多余空行合并 (3+ → 2)                                      │
+│ ③ 引用标记去除 ("> " 开头行)                                  │
+│ ④ 页眉页脚清除 (重复的短行模式)                                │
+│ ⑤ 页码去除                                                   │
+│ ⑥ 噪声字符清理                                               │
+│ ⑦ 断行修复 (句中断行合并为一行)                                │
+│ ⑧ 空白段清理                                                 │
+│ ⑨ 全角半角统一                                               │
+└──────────────────────┬───────────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Node 3: chunk       [node/rag_ingest/chunk_doc.py]          │
+│          ★ 核心: rag/chunker.py                               │
+│                                                              │
+│ 策略: 在空行（段落边界）处切分                                  │
+│ 代码块识别: ``` 标记区域保持完整 + 自动标记语言               │
+│ 目标大小: ~512 tokens/chunk                                  │
+└──────────────────────┬───────────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Node 4: overlap     [node/rag_ingest/overlap_chunk.py]      │
+│                                                              │
+│ 语义重叠注入:                                                 │
+│   相邻块在语义边界处注入 10-20% 重叠窗口 (~64-128 tokens)      │
+│   不是机械固定字符数 → 在段落边界前截取                         │
+└──────────────────────┬───────────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Node 5: enrich      [node/rag_ingest/enrich_chunk.py]       │
+│                                                              │
+│ 五维元数据增强:                                               │
+│ ① 结构位置: 第几章/第几节/页码                                 │
+│ ② 章节路径: 父章节→子章节 层级                                │
+│ ③ 相邻上下文: 前后 chunk 的摘要                               │
+│ ④ 关键词: LLM 提取 3-5 个                                    │
+│ ⑤ 文档上下文: 文件名/创建时间/类型                             │
+└──────────────────────┬───────────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Node 6: validate    [node/rag_ingest/validate_chunk.py]     │
+│                                                              │
+│ 六维质量过滤:                                                 │
+│ ① 空块: 直接剔除                                              │
+│ ② 最短长度: < 20 字符 → 剔除                                 │
+│ ③ 噪声比例: > 50% 特殊字符 → 剔除                            │
+│ ④ 语义断裂: 句子中间截断 → 标记                               │
+│ ⑤ 近似重复: 与前块相似度 > 0.9 → 剔除                         │
+│ ⑥ 超长截断: > 2000 tokens → 截断                             │
+└──────────────────────┬───────────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Node 7: embed       [node/rag_ingest/embed_chunk.py]        │
+│                                                              │
+│ 模型: moka-ai/m3e-base (768维, ~400MB, 惰性加载)             │
+│ 执行: asyncio.to_thread → 线程池卸载 (避免阻塞事件循环)        │
+│ 批量: 32 chunks/batch                                        │
+│ 离线优先: local_files_only=True (已缓存时跳过网络)            │
+└──────────────────────┬───────────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Node 8: store       [node/rag_ingest/store_chunk.py]        │
+│          ★ 核心: rag/store.py (双写 + 冷热分层)               │
+│                                                              │
+│ Redis HNSW (稠密热缓存):                                      │
+│   key: chunk:{doc_id}:{chunk_idx}                            │
+│   vector: [768 float32]                                      │
+│   metadata: {text, source, chapter, ...}                     │
+│                                                              │
+│ PostgreSQL pgvector (持久化):                                 │
+│   INSERT INTO chunks                                         │
+│   ON CONFLICT (doc_id, chunk_idx) DO UPDATE                  │
+│                                                              │
+│ PostgreSQL tsvector (稀疏检索):                               │
+│   自动从 text 列生成 → GIN 索引加速                           │
+│                                                              │
+│ 去重: MD5 文件哈希前 16 位 → 幂等导入                         │
+│ 容错: 多文件时单文件失败不阻塞                                 │
+└──────────────────────────────────────────────────────────────┘
+
+═══════════════════════════════════════════════════════════════════════════════
+               文档摄入完成 — 冷热分层存储，已可用于 RAG 查询
+═══════════════════════════════════════════════════════════════════════════════
+```
+
+**设计要点：**
+
+| 方面 | 策略 | 说明 |
+|------|------|------|
+| **解析** | 多引擎 + OCR 回退 | PyMuPDF 文本<50字→渲染为图像→OCR |
+| **预处理** | 九步清洗管道 | 控制字符/空行/引用/页码/页眉/页脚/噪声/断行/全角 |
+| **分块** | 语义边界 + 段落切分 | 代码块保持完整 |
+| **重叠** | 语义边界注入 10-20% | 非机械固定字符数 |
+| **丰富** | 五维元数据 | 结构位置 + 章节路径 + 上下文 + 关键词 + 文档信息 |
+| **校验** | 六维质量评分 | 空/短/噪/断/重/长 |
+| **向量化** | 惰性加载 + 线程池 | m3e-base（768维，~400MB） |
+| **存储** | Redis + PostgreSQL 双写 | HNSW 毫秒检索 + pgvector 持久化 + tsquery 稀疏 |
+| **去重** | 文件哈希幂等导入 | MD5 前 16 位，重复自动跳过 |
+| **容错** | 单文件失败不阻塞 | 全部失败才终止 |
+
+---
+
+## 9. 全流程详解五：安全沙箱 — 三级防护体系
+
+```
+═══════════════════════════════════════════════════════════════════════════════
+SafetyGuard — 工具调用经过三级防护 [safety.py]
+═══════════════════════════════════════════════════════════════════════════════
+
+┌─ 第一级: classify() — 风险分级 ────────────────────────────────────────┐
+│                                                                         │
+│ 输入: 工具名称                                                          │
+│ 查询: TOOL_RISK 表  [safety.py / tools/definitions.py]                 │
+│                                                                         │
+│  ┌─────────────┬──────────────────────────────────────────┐            │
+│  │ auto        │ 只读/无害操作                              │            │
+│  │             │ read_file, list_directory, search_files   │            │
+│  │             │ screenshot, get_system_info, read_clip..  │            │
+│  │             │ find_window, search_knowledge_base        │            │
+│  ├─────────────┼──────────────────────────────────────────┤            │
+│  │ confirm     │ 写操作/联网/高风险                          │            │
+│  │             │ write_file, delete_file, create_directory │            │
+│  │             │ move_file, run_shell, keyboard_type       │            │
+│  │             │ mouse_click, open_application             │            │
+│  │             │ write_clipboard, web_search, web_fetch    │            │
+│  ├─────────────┼──────────────────────────────────────────┤            │
+│  │ blocked     │ 系统破坏性操作 (直接拒绝)                    │            │
+│  │             │ rm -rf /, format, shutdown, chmod 777,    │            │
+│  │             │ fork bomb, 系统目录写入, SSH/AppData访问   │            │
+│  └─────────────┴──────────────────────────────────────────┘            │
+└─────────────────────────────────────────────────────────────────────────┘
+                          ↓
+┌─ 第二级: validate() — 参数安全校验 ─────────────────────────────────────┐
+│                                                                         │
+│ ① 路径穿越检测:                                                         │
+│    regex: \.\.\/ | \.\.\\                                              │
+│    绝对路径 + 相对路径拼接后是否逃逸                                      │
+│                                                                         │
+│ ② 路径黑名单 (Path Blacklist):                                          │
+│    C:/Windows, C:/Windows/System32                                     │
+│    C:/Program Files, C:/Program Files (x86)                            │
+│    /System, /etc, /boot                                                │
+│    .ssh, .gnupg                                                        │
+│    AppData/Roaming, AppData/Local                                      │
+│                                                                         │
+│ ③ 命令黑名单 (Command Blacklist):                                       │
+│    正则: rm\s+-rf\s+/, format\s, shutdown, reboot                     │
+│          chmod\s+777\s+/, :(){ :|:& };:, del /f /s                    │
+│          diskpart, reg\s+delete, >\s*/dev/sda                         │
+└─────────────────────────────────────────────────────────────────────────┘
+                          ↓
+┌─ 第三级: 运行时限制 ────────────────────────────────────────────────────┐
+│                                                                         │
+│ Shell 超时:     30 秒                                                   │
+│ 文件读取上限:    50 MB                                                   │
+│ 网页抓取超时:    15 秒                                                   │
+│ 按键间隔:       20 ms (keyboard_type)                                   │
+│ 搜索结果上限:    5 条 (web_search)                                       │
+│ 网页内容截断:    5000 字符 (web_fetch)                                   │
+│ FAILSAFE 保护:   pyautogui.FAILSAFE = True (鼠标移到角落中止)            │
+└─────────────────────────────────────────────────────────────────────────┘
+
+执行流程:
+
+  LLM 输出 tool_calls
+    │
+    ▼
+  SafetyPreFilterMiddleware (after_model)
+    │
+    ├── classify(tool) == "blocked"
+    │     → 注入 error ToolMessage("⛔ 此操作被安全策略阻止")
+    │     → LLM 收到错误 → 不执行 → 寻找替代方案
+    │
+    ├── classify(tool) == "confirm"
+    │     → SafetyPreFilter 放行
+    │     → HumanInTheLoopMiddleware → interrupt() → 等待用户审批
+    │     → approve → validate(params) → 执行
+    │     → reject  → 注入拒绝 ToolMessage
+    │
+    └── classify(tool) == "auto"
+          → validate(params) → 直接执行
+```
+
+---
+
+## 10. 全流程详解六：死循环治理 + 自愈修复
+
+```
+═══════════════════════════════════════════════════════════════════════════════
+LoopDefenseMiddleware — 四道防线逐级拦截 [middleware/loop_defense.py]
+═══════════════════════════════════════════════════════════════════════════════
+
+[防线 1] 步数预算 (Step Budget)
+────────────────────────────────
+  _step_count 每步 before_model 递增
+
+   0 ──────────────────────────────────────▶ 50 ──────▶ 60
+   正常执行                                    温和提醒    强制终止
+                                               │           │
+                                               ▼           ▼
+                                        "已达到最大步数  抛出异常
+                                         限制，请总结     结束本轮
+                                         当前结果"
+[防线 2] 哈希去重 (Action Hash Dedup)
+─────────────────────────────────────
+  每步: hash = MD5(tool_name, sorted(tool_args))
+  → 存入 _action_hashes 列表
+  → 同一 hash 连续出现 ≥ 3 次:
+      stuck_level += 1
+      注入 "你似乎重复执行了相同操作，请尝试不同的方法"
+
+[防线 3] 语义相似度检测 (Semantic Similarity)
+─────────────────────────────────────────────
+  连续 LLM 回复的语义向量比较 (m3e-base)
+  → 连续 3 步余弦相似度 > 0.9:
+      stuck_level += 1
+      注入 "你的策略没有实质变化，请重新思考问题"
+
+[防线 4] 错误模式匹配 (Pattern Matching)
+────────────────────────────────────────
+  正则匹配 LLM 输出:
+    /(I'?m\s+)?sorry/i | /我(无法|不能|做不到)/
+    /抱歉|对不起|不好意思/
+  → 连续出现 ≥ 3 次:
+      stuck_level += 1
+      注入 "请停止重复相同内容，尝试用具体工具解决问题"
+
+[分级干预] 根据 stuck_level
+───────────────────────────────
+  stuck_level 0: 正常
+  stuck_level 1: 温和提醒 → "请尝试不同的方法"
+  stuck_level 2: 强烈建议 → "你必须改变策略"
+  stuck_level 3: 注入 Few-shot 纠正示例 + 更多上下文
+  stuck_level 4: ★ 强制回滚 → 恢复到上次成功状态 + 更换工具组合
+
+
+═══════════════════════════════════════════════════════════════════════════════
+ErrorRecoveryMiddleware — 错误回传闭环 [middleware/error_recovery.py]
+═══════════════════════════════════════════════════════════════════════════════
+
+工具执行返回错误:
+  → 构建结构化错误反馈:
+
+    {
+      "error_type": "ToolExecutionError",
+      "tool": "write_file",
+      "message": "Permission denied: C:/Windows/System32/test.txt",
+      "suggestion": "该路径受系统保护，请选择用户目录下的路径"
+    }
+
+  → 注入 SystemMessage
+  → LLM 收到反馈 → 分析原因 → 修正参数 → 重新调用
+
+  常见错误类型:
+    PermissionError    → 建议更换路径
+    FileNotFoundError  → 建议先用 list_directory 确认
+    TimeoutError       → 建议拆分操作或减少范围
+    ValidationError    → 建议检查参数类型/范围
+    BlockedError       → 此操作被安全策略阻止，请用替代方案
+```
+
+---
+
+## 11. 全流程详解七：HITL 人机审批
+
+```
+═══════════════════════════════════════════════════════════════════════════════
+HumanInTheLoopMiddleware — 官方 HITL 审批流程
+═══════════════════════════════════════════════════════════════════════════════
+
+代码位置: [graphs/agent_graph.py:346-349]
+          _build_interrupt_on() [agent_graph.py:206-228]
+
+[Step 1] 配置构建
+──────────────────
+_build_interrupt_on(tools):
+
+  for tool_name, risk in TOOL_RISK.items():
+    risk == "auto"    → interrupt_on[tool] = False  直接放行
+    risk == "confirm" → interrupt_on[tool] = True   触发中断
+    risk == "blocked" → interrupt_on[tool] = False  由 SafetyPreFilter 前置阻断
+
+  动态工具 (MCP):
+    不在 TOOL_RISK 白名单 → 默认 True = 需要审批（保守策略）
+
+[Step 2] 中断触发
+──────────────────
+after_model 阶段 → HITL 检查:
+  interrupt_on["delete_file"] == True
+  → interrupt()  # LangGraph 官方中断机制
+
+[Step 3] SSE 推送
+──────────────────
+LangGraph Server → SSE event:
+  event: interrupt
+  data: {
+    "id": "approve-550e8400-...",
+    "name": "delete_file",
+    "value": {"path": "C:/Users/xxx/Desktop/temp.txt"}
+  }
+
+[Step 4] 用户决策
+──────────────────
+前端显示审批栏 → 用户选择:
+
+  批准 (approve):
+    → POST /runs/stream with command.resume = "approved"
+    → 工具继续执行
+
+  编辑 (edit):
+    → 修改参数后 POST command.resume with modified args
+    → 以新参数执行
+
+  拒绝 (reject):
+    → POST /runs/stream with command.resume = null
+    → 注入拒绝 ToolMessage
+    → LLM 体面解释 + 尝试替代方案
+
+[Step 5] 执行恢复
+──────────────────
+Agent 端收到 resume:
+  if approved:
+    ToolNode 执行工具 → 返回结果
+  else:
+    注入 ToolMessage(content="用户拒绝执行此操作")
+    → LLM: "好的，主人取消了删除操作。是否需要其他帮助？"
+
+═══════════════════════════════════════════════════════════════════════════════
+```
+
+---
+
+## 12. 全流程详解八：执行模式子图
+
+```
+═══════════════════════════════════════════════════════════════════════════════
+4 种执行模式 — 作为子图工具在 agent_graph 中使用
+═══════════════════════════════════════════════════════════════════════════════
+
+代码位置: [modes/]
+
+┌─ react ───────────────────────────────────────────────────────────────┐
+│ modes/react.py  →  langgraph.json: react_agent                        │
+│                                                                        │
+│ 标准 ReAct 循环:                                                       │
+│                                                                        │
+│   ┌──────────┐     ┌──────────┐     ┌──────────┐                      │
+│   │  think   │ ──▶ │   act    │ ──▶ │ observe  │ ──▶ 循环或完成       │
+│   │ (LLM推理) │     │ (调工具)  │     │ (看结果)  │                      │
+│   └──────────┘     └──────────┘     └──────────┘                      │
+│                                                                        │
+│   适用: 通用任务、简单工具调用                                          │
+└────────────────────────────────────────────────────────────────────────┘
+
+┌─ reflect ─────────────────────────────────────────────────────────────┐
+│ modes/reflect.py  →  langgraph.json: reflect_agent                    │
+│                                                                        │
+│ 自我审查流程 (最多 2 次修正):                                           │
+│                                                                        │
+│   ┌──────────┐     ┌──────────┐     ┌──────────┐                      │
+│   │  执行    │ ──▶ │ 自我审查  │ ──▶ │  修正    │ ──▶ 合格则输出       │
+│   │ (完成任务) │     │ 正确性    │     │ (改进)   │     不合格则再审     │
+│   │           │     │ 安全性    │     │          │                      │
+│   │           │     │ 完整性    │     │          │                      │
+│   │           │     │ 风格     │     │          │                      │
+│   └──────────┘     └──────────┘     └──────────┘                      │
+│                                                                        │
+│   适用: 代码生成、文档编写、配置文件修改等对质量有要求的任务               │
+└────────────────────────────────────────────────────────────────────────┘
+
+┌─ orchestrator ─────────────────────────────────────────────────────────┐
+│ modes/orchestrator.py  →  langgraph.json: orchestrator_agent           │
+│                                                                        │
+│ 任务编排流程:                                                           │
+│                                                                        │
+│   ┌──────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐    │
+│   │ 规划分析  │ ──▶ │ 拆解任务  │ ──▶ │ 依次执行  │ ──▶ │ 综合汇总  │    │
+│   │ (理解意图) │     │ (≤5子任务) │     │ (每步验证) │     │ (结构化报告) │    │
+│   └──────────┘     └──────────┘     └──────────┘     └──────────┘    │
+│                                                                        │
+│   适用: 多步骤有依赖的复杂任务（如"清理桌面+分类文件+生成报告"）          │
+└────────────────────────────────────────────────────────────────────────┘
+
+┌─ supervisor ───────────────────────────────────────────────────────────┐
+│ modes/supervisor.py  →  langgraph.json: supervisor_agent               │
+│                                                                        │
+│ 专家分配流程:                                                           │
+│                                                                        │
+│                      ┌──────────┐                                      │
+│                      │  主管    │                                      │
+│                      │ (分析任务)│                                      │
+│                      └────┬─────┘                                      │
+│          ┌────────────────┼────────────────┐                           │
+│          ▼                ▼                ▼                           │
+│   ┌──────────┐    ┌──────────┐     ┌──────────┐                       │
+│   │  coder   │    │ analyst  │     │  tester  │  ...                  │
+│   │ (写代码)  │    │ (分析数据)│     │ (测试验证)│                       │
+│   └────┬─────┘    └────┬─────┘     └────┬─────┘                       │
+│        └───────────────┼────────────────┘                              │
+│                        ▼                                               │
+│                 ┌──────────┐                                           │
+│                 │ 综合输出  │                                           │
+│                 └──────────┘                                           │
+│                                                                        │
+│   适用: 跨领域复杂任务（需要代码+分析+测试+运维多视角）                    │
+└────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 13. 关键模块
+
+### agent_graph.py — 统一 Agent 入口
+
+[`graphs/agent_graph.py`](src/agent/graphs/agent_graph.py)
+
+```python
+from langchain.agents import create_agent
+from src.agent.common.llm import model
+from src.agent.state import AniPetState
+from src.agent.common.context import ContextSchema
+
+agent_graph = create_agent(
+    model=model,
+    tools=_collect_all_tools(),         # 24 个工具（19 原子 + 5 子图）
+    system_prompt=_build_system_prompt(), # 猫娘人格 + CoT + Few-shot
+    state_schema=AniPetState,
+    context_schema=ContextSchema,
+    middleware=[
+        SummaryMiddleware(),             # 上下文管理：对话摘要 + Store 持久化
+        ToolRetrievalMiddleware(),       # RAG 工具语义检索 + 筛选（before_model）
+        AgentTraceMiddleware(),          # Token 预算 + 消耗记录 + 工具计时
+        LoopDefenseMiddleware(),         # 死循环治理三道防线
+        ErrorRecoveryMiddleware(),       # 错误回传闭环 + 状态反思
+        HumanInTheLoopMiddleware(        # 官方 HITL: confirm 工具 → interrupt()
+            interrupt_on=_build_interrupt_on(tools),
+        ),
+        SafetyPreFilterMiddleware(),     # 前置阻断: blocked 工具硬拦截
+        ToolGuardMiddleware(),           # Pydantic 参数二次校验（wrap_tool_call）
+        EmotionMiddleware(),             # 情感解析: AI 回复 → emotion 标签
+    ],
+)
+```
+
+### Agent 系统提示词
+
+[`graphs/agent_graph.py:58-173`](src/agent/graphs/agent_graph.py#L58-L173)
+
+融合四个关键要素：
+- **猫娘人格**：清雅温润、短句留白、中文为主、禁用表情符号和颜文字
+- **CoT 强制规则**：调用任何工具前必须输出 2-4 句思考，先想后做，禁止只描述不执行
+- **Few-shot 示例**：5 正确 + 3 错误对照（特别强调 write_file 能创建文件、不要用 run_shell 替代专用工具）
+- **行为准则**：普通聊天直接回复、高风险操作确认、错误修正重试
+
+### common/llm.py — LLM 与嵌入模型
+
+[`common/llm.py`](src/agent/common/llm.py)
+
+```python
+# 主 LLM（DeepSeek Chat，temperature=0.3）
+model = ChatDeepSeek(
+    model="deepseek-chat",
+    api_key=os.getenv("DEEPSEEK_API_KEY"),
+    base_url=os.getenv("DEEPSEEK_BASE_URL"),
+    temperature=0.3,  # 适度随机性，避免"只描述不调用工具"的模式
+)
+
+# 嵌入模型（m3e-base，768 维，惰性加载 ~400MB，中文优化）
+# 通过 load_sentence_transformer() 与 reranker 共享离线优先加载逻辑
+def get_embedding_model():
+    return load_sentence_transformer(
+        os.getenv("EMBEDDING_MODEL", "m3e-base"),
+        "SentenceTransformer",
+    )
+```
+
+### state/agent.py — AniPetState
+
+[`state/agent.py`](src/agent/state/agent.py)
+
+继承 `langchain.agents.AgentState`，扩展宠物专属字段：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `messages` | `list[AnyMessage]` | 对话消息（AgentState 自带，add_messages reducer） |
+| `pet_name` | `NotRequired[str]` | 宠物名称（如 "小麦"、"小咪"） |
+| `pet_mood` | `NotRequired[str]` | 当前情绪（happy/sleepy 等） |
+| `emotion` | `NotRequired[EmotionType]` | 情感标签（EmotionMiddleware 解析后设置 → 前端选贴纸） |
+| `summary` | `NotRequired[str]` | 对话摘要（SummaryMiddleware 自动管理） |
+| `pending_approval` | `NotRequired[bool]` | 是否等待用户审批 |
+| `approval_id` | `NotRequired[str]` | 审批关联的工具名 |
+| `approval_tool` | `NotRequired[dict]` | 待审批的工具调用详情 |
+| `_step_count` | `NotRequired[int]` | 步数计数（死循环治理） |
+| `_stuck_level` | `NotRequired[int]` | 卡死等级 0-4（死循环治理） |
+| `_trace_records` | `NotRequired[list]` | 每轮 trace 记录（AgentTraceMiddleware） |
+| `_trace_token_budget_remaining` | `NotRequired[int]` | 会话级剩余 token 预算（默认 100k） |
+| `_active_tools` | `NotRequired[list]` | 当前轮次筛选后的活跃工具列表 |
+
+### rag/ — RAG 基础设施层
+
+| 模块 | 功能 | 技术 |
+|------|------|------|
+| `parser.py` | 文档解析 | PyMuPDF, pdfplumber, python-docx, OCR(扫描页回退), httpx+html2text(URL) |
+| `preprocessor.py` | 预处理去噪 | 九步管道：控制字符/空行/引用/页码/页眉/页脚/噪声字符/断行修复/空白段 |
+| `chunker.py` | 语义分块 | 空行边界 + 128 token 重叠窗口 + 代码块检测 + 语言自动标记 |
+| `retriever.py` | 混合检索 | 自适应查询分类 + 加权 RRF 排名融合（dense + sparse + multi-query + HyDE + step-back） |
+| `reranker.py` | 动态阈值重排序 | Cross-Encoder(BGE-Reranker-v2-m3) + max_score×threshold 动态选择 + min_k 兜底 |
+| `compressor.py` | 上下文压缩 | 语义去重(SequenceMatcher) + 分数感知截断 + 来源标注 |
+| `store.py` | 向量存储 | Redis HNSW(稠密热缓存) + PostgreSQL pgvector(向量持久化) + tsquery(稀疏检索)，冷热分层 |
+| `ocr.py` | 图片 OCR | 扫描页文本提取降级方案 |
+
+### 动态阈值重排序（v2 新特性）
+
+传统的 RAG 重排序使用固定 `top_k`（如 top-8），存在两难困境：
+- k 太小 → 优质查询浪费上下文窗口空间
+- k 太大 → 劣质查询引入无关噪音
+
+v2 版本采用**动态分数阈值**策略：
+
+```
+max_score = 排序后第一个 chunk 的 Cross-Encoder 分数
+threshold = max_score × score_threshold (默认 0.5)
+selected = 所有 rerank_score ≥ threshold 的 chunk
+
+if len(selected) < min_k(3)  → 取 top min_k（兜底）
+if len(selected) > max_k(12) → 截断至 max_k（上限）
+```
+
+### safety.py — 安全沙箱
+
+[`safety.py`](src/agent/safety.py)
+
+`SafetyGuard` 提供三级防护：
+
+- **classify()**：`auto` / `confirm` / `blocked` 分级
+- **validate()**：路径穿越检测 + 危险命令正则匹配 + 路径黑名单
+- **运行时限制**：Shell 30s 超时、文件读取 50MB 上限
+
+### skills/ — 技能系统
+
+[`skills/`](src/agent/skills/)
+
+预设的多步骤 Agent 工作流，当前内置 `file_cleanup`（扫描→列出→删除→汇总）。
+
+```python
+from src.agent.skills.registry import register, SkillDef, SkillStep
+
+register(SkillDef(
+    name="my_skill",
+    description="技能描述",
+    keywords=["关键词"],
+    steps=[
+        SkillStep(prompt="第一步提示词...", tools=["tool1"], max_turns=3),
+        SkillStep(prompt="第二步提示词...", tools=["tool2"], max_turns=5),
+    ],
+))
+```
+
+### mcp/ — MCP 集成
+
+[`mcp/`](src/agent/mcp/)
+
+通过 Model Context Protocol 动态发现外部工具：
+
+- **声明式配置**：`mcp_servers.json` 配置，兼容 Claude Desktop 格式
+- **非侵入**：`get_all_tools()` 联合返回原生 + MCP 工具
+- **命名隔离**：`mcp__<server>__<tool>` 格式
+- **优雅降级**：MCP Server 不可用时仅跳过其工具
+- **默认拒绝原则**：不在 TOOL_RISK 白名单中的 MCP 工具默认需要用户确认
+
+---
+
+## 14. 项目结构
 
 ```
 agent/
@@ -385,296 +1335,7 @@ agent/
 
 ---
 
-## 关键模块
-
-### agent_graph.py — 统一 Agent 入口
-
-```python
-from langchain.agents import create_agent
-from src.agent.common.llm import model
-from src.agent.state import AniPetState
-from src.agent.common.context import ContextSchema
-
-agent_graph = create_agent(
-    model=model,
-    tools=_collect_all_tools(),         # 24 个工具（19 原子 + 5 子图）
-    system_prompt=_build_system_prompt(), # 猫娘人格 + CoT + Few-shot
-    state_schema=AniPetState,
-    context_schema=ContextSchema,
-    middleware=[
-        SummaryMiddleware(),             # 上下文管理：对话摘要 + Store 持久化
-        ToolRetrievalMiddleware(),       # RAG 工具语义检索 + 筛选（before_model）
-        AgentTraceMiddleware(),          # Token 预算 + 消耗记录 + 工具计时
-        LoopDefenseMiddleware(),         # 死循环治理三道防线
-        ErrorRecoveryMiddleware(),       # 错误回传闭环 + 状态反思
-        HumanInTheLoopMiddleware(        # 官方 HITL: confirm 工具 → interrupt()
-            interrupt_on=_build_interrupt_on(tools),
-        ),
-        SafetyPreFilterMiddleware(),     # 前置阻断: blocked 工具硬拦截
-        ToolGuardMiddleware(),           # Pydantic 参数二次校验（wrap_tool_call）
-        EmotionMiddleware(),             # 情感解析: AI 回复 → emotion 标签
-    ],
-)
-```
-
-**中间件执行流程**：
-
-```
-before_model:  Summary → ToolRetrieval → AgentTrace → LoopDefense
-                     ↓
-                [LLM 推理]
-                     ↓
-after_model（反向执行）:
-  Emotion → ToolGuard → SafetyPreFilter → HITL(official) → ErrorRecovery → LoopDefense → AgentTrace
-                     ↓
-wrap_tool_call（嵌套）:
-  AgentTrace( LoopDefense( ErrorRecovery( ToolGuard( handler ) ) ) )
-```
-
-### Agent 系统提示词
-
-融合了四个关键要素：
-- **猫娘人格**：清雅温润、短句留白、中文为主、禁用表情符号和颜文字
-- **CoT 强制规则**：调用任何工具前必须输出 2-4 句思考，先想后做，禁止只描述不执行
-- **Few-shot 示例**：5 正确 + 3 错误对照（特别强调 write_file 能创建文件、不要用 run_shell 替代专用工具）
-- **行为准则**：普通聊天直接回复、高风险操作确认、错误修正重试
-
-### common/llm.py — LLM 与嵌入模型
-
-```python
-# 主 LLM（DeepSeek Chat，temperature=0.3）
-model = ChatDeepSeek(
-    model="deepseek-chat",
-    api_key=os.getenv("DEEPSEEK_API_KEY"),
-    base_url=os.getenv("DEEPSEEK_BASE_URL"),
-    temperature=0.3,  # 适度随机性，避免"只描述不调用工具"的模式
-)
-
-# 嵌入模型（m3e-base，768 维，惰性加载 ~400MB，中文优化）
-# 通过 load_sentence_transformer() 与 reranker 共享离线优先加载逻辑
-# 模型已缓存时 local_files_only=True 跳过网络检查
-def get_embedding_model():
-    return load_sentence_transformer(
-        os.getenv("EMBEDDING_MODEL", "m3e-base"),
-        "SentenceTransformer",
-    )
-```
-
-### state/agent.py — AniPetState
-
-继承 `langchain.agents.AgentState`，扩展宠物专属字段：
-
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| `messages` | `list[AnyMessage]` | 对话消息（AgentState 自带，add_messages reducer） |
-| `pet_name` | `NotRequired[str]` | 宠物名称（如 "小麦"、"小咪"） |
-| `pet_mood` | `NotRequired[str]` | 当前情绪（happy/sleepy 等） |
-| `emotion` | `NotRequired[EmotionType]` | 情感标签（EmotionMiddleware 解析后设置，前端据此选贴纸） |
-| `summary` | `NotRequired[str]` | 对话摘要（SummaryMiddleware 自动管理） |
-| `pending_approval` | `NotRequired[bool]` | 是否等待用户审批 |
-| `approval_id` | `NotRequired[str]` | 审批关联的工具名 |
-| `approval_tool` | `NotRequired[dict]` | 待审批的工具调用详情 |
-| `_step_count` | `NotRequired[int]` | 步数计数（死循环治理） |
-| `_stuck_level` | `NotRequired[int]` | 卡死等级 0-4（死循环治理） |
-| `_trace_records` | `NotRequired[list]` | 每轮 trace 记录（AgentTraceMiddleware） |
-| `_trace_token_budget_remaining` | `NotRequired[int]` | 会话级剩余 token 预算（默认 100k） |
-| `_active_tools` | `NotRequired[list]` | 当前轮次筛选后的活跃工具列表 |
-
-### RAG 查询子图（rag_graph.py）
-
-6 节点流水线，作为 `query_knowledge_base` 工具的引擎。
-采用业界标准的 RAG 增强策略：
-
-```
-用户问题
-  │
-  ▼
-analyze_query   ← 查询分析：类型分类 + 子查询拆解 + 关键词提取 + step-back 抽象
-  │               （参照 Google Query Understanding / LlamaIndex QueryTransform）
-  │
-  ▼
-hyde            ← HyDE 假设文档生成（参照 Gao et al. 2022）
-  │               动态按需触发：短查询/关键词→生成，长完整问句→跳过
-  │               生成假设答案作为稠密检索锚点，桥接短查询-长文档的语义鸿沟
-  │
-  ▼
-retrieve        ← 增强混合检索（参照 Elasticsearch 8.x RRF）：
-  │               自适应查询分类 → 稠密/稀疏权重动态调整
-  │               · semantic（概念理解）→ dense:0.75, sparse:0.25
-  │               · precise（精确查找）→ dense:0.20, sparse:0.80
-  │               · mixed（混合型）  → dense:0.50, sparse:0.50
-  │               两路各取 20 候选 → 加权 RRF 融合取 Top-15
-  │
-  ▼
-rerank          ← Cross-Encoder 动态阈值重排序（BGE-Reranker-v2-m3）
-  │               ★ v2 新特性：动态分数阈值替代固定 top-k
-  │               1. Cross-Encoder 对所有候选打分
-  │               2. 计算动态阈值 = max_score × score_threshold（默认 0.5）
-  │               3. 选取所有分数 ≥ 阈值的 chunk
-  │               4. 兜底：通过数 < min_k(3) → 取 top min_k
-  │               5. 截断：通过数 > max_k(12) → 取 top max_k
-  │               高质量查询自动返回更多结果，低质量查询自动过滤噪音
-  │
-  ▼
-compress        ← 语义去重（SequenceMatcher）+ 分数感知截断
-  │               优先保留 rerank_score 高的 chunk，Token 预算 4000
-  │
-  ▼
-generate_rag    ← 结构化回答（## 回答 + ## 来源）
-                  查询类型感知（comparison=对比 / multi_hop=分步推理 / summary=概括）
-```
-
-**策略对照**：
-
-| 策略 | 解决的问题 | 参照 |
-|------|-----------|------|
-| **查询分析**（分类+拆解+关键词） | 口语→精确检索词，复合问题→子查询链 | Google Query Understanding |
-| **自适应查询分类** | 语义型/精确型查询需要不同的融合权重 | Elasticsearch 混合搜索 |
-| **RRF 融合** | 稠密/稀疏分数量纲不同，加权不可靠 | Elasticsearch 8.x / Vespa |
-| **HyDE** | 短查询与长文档的向量空间鸿沟 | Gao et al. 2022 |
-| **step-back 扩展** | 具体问题检索面窄 | DeepMind Step-Back Prompting |
-| **动态阈值重排序（v2）** | 固定 top-k 太小浪费窗口/太大引入噪音 | Cross-Encoder + 自适应阈值 |
-| **语义去重** | 重叠窗口分块导致的近似重复 | Anthropic Contextual RAG |
-| **分数感知截断** | 简单截断可能丢掉高分 chunk | LLMLingua |
-| **结构化输出** | 回答无来源追溯 | Self-RAG |
-
-### RAG 摄入子图（rag_ingest_graph.py）
-
-8 节点线性流水线，负责将外部文档处理为可检索的向量化知识片段：
-
-```
-文件输入
-  │
-  ▼
-parse         ← 多格式解析：PyMuPDF(pdf) + pdfplumber(表格) + python-docx(Word)
-  │              httpx 异步抓取 URL + html2text 转 Markdown
-  │              OCR 扫描页回退（文本<50字符→渲染为图像→OCR提取）
-  │
-  ▼
-preprocess    ← 九步清洗管道：控制字符、空行、引用标记、页码、页眉页脚等噪声去除
-  │
-  ▼
-chunk         ← 策略自适应语义分块：按段落边界切分 + 代码块识别 + 语言自动标记
-  │
-  ▼
-overlap       ← 语义重叠注入：相邻块在语义边界处注入 10-20% 重叠窗口，防止跨块断裂
-  │
-  ▼
-enrich        ← 五维元数据增强：结构位置 + 章节路径 + 相邻上下文 + 关键词 + 文档上下文
-  │
-  ▼
-validate      ← 六维质量过滤：空块/过短/噪声/断裂/重复/超长 → 逐块质量评分
-  │
-  ▼
-embed         ← 批量向量嵌入：SentenceTransformer (m3e-base, 768维)，asyncio.to_thread 卸载
-  │
-  ▼
-store         ← PG pgvector 持久化 + Redis HNSW 热缓存双写
-                 冷热分层：PG 为数据源，Redis 为加速层，宕机后自动重建
-```
-
-**设计要点**：
-
-| 方面 | 策略 | 说明 |
-|------|------|------|
-| **解析** | 多引擎 + OCR 回退 | PyMuPDF 文本<50字符→渲染为图像→OCR，确保扫描版 PDF 可提取 |
-| **预处理** | 九步清洗管道 | 控制字符过滤、多余空行合并、引用标记去除、页码/页眉/页脚清除 |
-| **分块** | 语义边界 + 重叠窗口 | 在空行（段落边界）处切分，相邻块重叠 128 tokens，代码块自动标记语言 |
-| **重叠** | 语义边界注入 | 仅在语义边界处注入 10-20% 重叠，避免机械式的固定字符数重叠 |
-| **丰富** | 五维元数据 | 结构位置、章节路径、前后相邻 chunk 摘要、LLM 关键词、文档级上下文 |
-| **校验** | 六维质量评分 | 空块检测、最短长度校验、噪声比例、语义断裂、近似重复、超长截断 |
-| **向量化** | 惰性加载 + 线程池卸载 | m3e-base（768维，~400MB），`asyncio.to_thread` 避免阻塞事件循环 |
-| **存储** | Redis + PostgreSQL 双写 | Redis HNSW 语义检索（毫秒级）+ PostgreSQL pgvector 向量持久化 + tsquery 关键词检索（GIN 索引） |
-| **去重** | 文件哈希幂等导入 | MD5 前16位，重复文档自动跳过 |
-| **容错** | 单文件失败不阻塞 | 多文件摄入时，单个解析失败收集错误继续处理其余，全部失败才终止 |
-
-### rag/ — RAG 基础设施层
-
-| 模块 | 功能 | 技术 |
-|------|------|------|
-| `parser.py` | 文档解析 | PyMuPDF, pdfplumber, python-docx, OCR(扫描页回退), httpx+html2text(URL) |
-| `preprocessor.py` | 预处理去噪 | 九步管道：控制字符/空行/引用/页码/页眉/页脚/噪声字符/断行修复/空白段 |
-| `chunker.py` | 语义分块 | 空行边界 + 128 token 重叠窗口 + 代码块检测 + 语言自动标记 |
-| `retriever.py` | 混合检索 | 自适应查询分类 + 加权 RRF 排名融合（dense + sparse + multi-query + HyDE + step-back） |
-| `reranker.py` | 动态阈值重排序 | Cross-Encoder(BGE-Reranker-v2-m3) + max_score×threshold 动态选择 + min_k 兜底 |
-| `compressor.py` | 上下文压缩 | 语义去重(SequenceMatcher) + 分数感知截断 + 来源标注 |
-| `store.py` | 向量存储 | Redis HNSW(稠密热缓存) + PostgreSQL pgvector(向量持久化) + tsquery(稀疏检索)，冷热分层 |
-| `ocr.py` | 图片 OCR | 扫描页文本提取降级方案 |
-
-### 动态阈值重排序（v2 新特性）
-
-传统的 RAG 重排序使用固定 `top_k`（如 top-8），存在两难困境：
-- k 太小 → 优质查询浪费上下文窗口空间
-- k 太大 → 劣质查询引入无关噪音
-
-v2 版本采用**动态分数阈值**策略，根据 Cross-Encoder 实际打分自动决定返回数量：
-
-```
-max_score = 排序后第一个 chunk 的 Cross-Encoder 分数
-threshold = max_score × score_threshold (默认 0.5)
-selected = 所有 rerank_score ≥ threshold 的 chunk
-
-if len(selected) < min_k(3)  → 取 top min_k（兜底，保证最少返回）
-if len(selected) > max_k(12) → 截断至 max_k（上限，防止超出窗口）
-```
-
-**效果**：
-- 高质量查询（多个文档高度匹配）→ 自动返回更多结果（最多 12）
-- 低质量查询（仅个别文档相关）→ 自动过滤弱相关结果，保留最少 3 个兜底
-- 无需手动调参，自适应查询难度
-
-### modes/ — 执行模式子图
-
-| 模式 | 流程 | 适用场景 |
-|------|------|---------|
-| **react** | think → act → observe 循环 | 通用任务 |
-| **reflect** | 执行 → 自我审查（正确性/安全性/完整性/风格）→ 修正（≤2次） | 代码/文档/配置 |
-| **orchestrator** | 规划 → 子任务（≤5个）→ 依次执行 → 综合 | 多步骤有依赖 |
-| **supervisor** | 主管分析 → 专家(coder/analyst/tester/ops) → 综合 | 跨领域任务 |
-
-### safety.py — 安全沙箱
-
-`SafetyGuard` 提供三级防护：
-
-- **classify()**：`auto` / `confirm` / `blocked` 分级
-- **validate()**：路径穿越检测 + 危险命令正则匹配 + 路径黑名单
-- **运行时限制**：Shell 30s 超时、文件读取 50MB 上限
-
-**路径黑名单**：`C:/Windows`、`C:/Program Files`、`/System`、`.ssh`、`AppData/Roaming` 等
-
-**命令黑名单**：`rm -rf /`、`format`、`shutdown`、`chmod 777 /`、fork bomb 等
-
-### skills/ — 技能系统
-
-预设的多步骤 Agent 工作流，当前内置 `file_cleanup`（扫描→列出→删除→汇总）。
-
-```python
-from src.agent.skills.registry import register, SkillDef, SkillStep
-
-register(SkillDef(
-    name="my_skill",
-    description="技能描述",
-    keywords=["关键词"],
-    steps=[
-        SkillStep(prompt="第一步提示词...", tools=["tool1"], max_turns=3),
-        SkillStep(prompt="第二步提示词...", tools=["tool2"], max_turns=5),
-    ],
-))
-```
-
-### mcp/ — MCP 集成
-
-通过 Model Context Protocol 动态发现外部工具：
-
-- **声明式配置**：`mcp_servers.json` 配置，兼容 Claude Desktop 格式
-- **非侵入**：`get_all_tools()` 联合返回原生 + MCP 工具
-- **命名隔离**：`mcp__<server>__<tool>` 格式
-- **优雅降级**：MCP Server 不可用时仅跳过其工具
-- **默认拒绝原则**：不在 TOOL_RISK 白名单中的 MCP 工具默认需要用户确认
-
----
-
-## 持久化
+## 15. 持久化
 
 ### 两层记忆架构
 
@@ -697,7 +1358,7 @@ register(SkillDef(
 
 ---
 
-## 配置
+## 16. 配置
 
 ### 环境变量
 
@@ -723,6 +1384,8 @@ graph.ainvoke(input, config)
 
 ### langgraph.json — 注册的图
 
+[`langgraph.json`](langgraph.json)
+
 | Graph Key | 文件 | 用途 |
 |-----------|------|------|
 | `agent` | `agent_graph.py` | **唯一入口**，统一 Agent |
@@ -735,7 +1398,7 @@ graph.ainvoke(input, config)
 
 ---
 
-## 技术栈
+## 17. 技术栈
 
 | 组件 | 选型 | 说明 |
 |------|------|------|
@@ -759,17 +1422,6 @@ graph.ainvoke(input, config)
 
 ---
 
-## 与旧后端的关系
-
-```
-AniPet/
-├── backend/          ← 原有 FastAPI 后端（保留不动）
-│   ├── main.py
-│   └── agent/
-│
-└── agent/            ← 🆕 LangGraph 标准项目（本目录）
-    ├── langgraph.json
-    └── src/agent/
-```
-
-后续建议前端 Qt 应用逐步迁移到 LangGraph Server 的 `/runs/stream` API。
+> **文档维护者**: lfz-coder
+> **最后更新**: 2026-07-13 (v1.2 — findFriend 架构对齐)
+> **项目主文档**: [../README.md](../README.md) · 前端文档: [../frontend/README.md](../frontend/README.md)

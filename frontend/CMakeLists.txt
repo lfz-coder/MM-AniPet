@@ -31,11 +31,12 @@ set(SOURCES
     src/ui/ChatWindow.cpp
     src/ui/SettingsDialog.cpp
     src/ui/KnowledgeWindow.cpp
-    src/network/BackendClient.cpp
+    src/network/NetClient.cpp
     src/audio/SpeechPlayer.cpp
     src/audio/VoiceManager.cpp
     src/state/PetStatus.cpp
     src/state/ConversationManager.cpp
+    src/state/DataCenter.cpp
 )
 
 # ── 头文件列表 ——————————————————————————————————————————————————
@@ -49,11 +50,12 @@ set(HEADERS
     src/ui/ChatWindow.h
     src/ui/SettingsDialog.h
     src/ui/KnowledgeWindow.h
-    src/network/BackendClient.h
+    src/network/NetClient.h
     src/audio/SpeechPlayer.h
     src/audio/VoiceManager.h
     src/state/PetStatus.h
     src/state/ConversationManager.h
+    src/state/DataCenter.h
     src/util/MarkdownParser.h
     src/util/ThemeConstants.h
 )
