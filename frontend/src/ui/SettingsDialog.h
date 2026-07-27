@@ -83,9 +83,23 @@ private:
     // —— 情绪动画映射 ——————————————————————————————————————
     QMap<SpineRenderer::PetState, QComboBox *> m_moodCombos;
 
+    // ── MCP 服务器配置 ────────────────────────────────────
+    QLineEdit m_mcpConfigPathEdit;      ///< mcp_servers.json 路径
+    QPushButton m_mcpEditBtn;            ///< 编辑 MCP 配置按钮
+    QPushButton m_mcpReloadBtn;          ///< 重载 MCP 工具按钮
+    QLabel m_mcpStatusLabel;             ///< MCP 状态显示
+
     QPushButton m_saveBtn;          ///< 保存按钮
     QPushButton m_cancelBtn;        ///< 取消按钮
     QStringList m_animations;       ///< 当前可用动画列表
     QString m_spinePath;            ///< 当前 Spine 路径
     QString m_spineCharacter;       ///< 当前角色名
+
+public:
+    /// 设置 MCP 连接状态显示
+    void setMCPStatus(const QString &status, bool ok);
+
+signals:
+    /// MCP 配置变更触发重载
+    void mcpReloadRequested();
 };

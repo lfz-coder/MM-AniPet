@@ -1,26 +1,45 @@
 """预定义智能体技能 —— 导入时自动注册到技能系统。
 
-技能（Skill）是预定义的多步骤智能体工作流，为常见任务提供
-开箱即用的执行方案。每个技能包含：
-- 名称和描述：标识技能的用途
-- 关键词列表：用于与用户任务描述进行匹配
-- 步骤序列：每个步骤包含提示词模板、可用工具和最大轮次
+本包提供两套技能体系：
 
-当前已注册的技能：
-- file_cleanup（文件清理）：扫描并清理指定目录中的临时文件和旧文件
+1. 传统关键词匹配技能（registry.py）
+   - SkillDef + SkillStep 数据类
+   - 通过关键词子串匹配选择技能
+   - 技能通过代码定义（Python SkillDef 实例）
+   - 当前已注册：file_cleanup（文件清理）
 
-技能生命周期：
+2. 标准 SKILL.md 惰性加载技能（loader.py）★ 推荐
+   - 兼容 Claude Code / Superpowers 标准 Skill 格式
+   - 三层惰性加载：L1 元数据 → L2 正文 → L3 配套资源
+   - 从 .agents/skills/ 目录自动发现，无需代码注册
+   - 通过 use_skill 工具触发 L2 加载
+   - 当前已发现：13 个设计/前端/品牌类技能
+
+技能生命周期（传统）：
 1. 本模块导入时自动执行 register() 将技能注册到 SKILL_REGISTRY
 2. 用户发出任务时，match_skill() 通过关键词匹配选择合适的技能
 3. 匹配到的技能通过 Chain 模式或 ReAct 模式执行其步骤序列
 
+技能生命周期（SKILL.md）：
+1. 从网上下载 Skill → 放入 .agents/skills/<name>/SKILL.md
+2. Agent 启动时 SkillLoader 自动扫描并提取 L1 元数据
+3. L1 元数据注入系统提示词 → 模型判断匹配 → 调用 use_skill 工具
+4. use_skill 触发 L2 惰性加载 → 完整指令注入下一轮推理上下文
+5. 执行中通过 read_file/run_shell 按需读取 L3 配套资源
+
 添加新技能的方法：
-1. 在 skills/__init__.py 中定义 SkillDef 实例
-2. 调用 register() 注册
-3. 无需修改其他模块
+1. 传统方式：在 skills/__init__.py 中定义 SkillDef 实例 + 调用 register()
+2. 推荐方式：将 SKILL.md 放入 .agents/skills/<name>/ 目录（零代码）
 """
 
 from src.agent.skills.registry import register, SkillDef, SkillStep
+from src.agent.skills.loader import (
+    SkillLoader,
+    SkillMeta,
+    SkillBody,
+    get_skill_loader,
+    reload_skills,
+)
 
 # ---------------------------------------------------------------------------
 # 文件清理技能

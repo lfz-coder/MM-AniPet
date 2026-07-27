@@ -84,11 +84,12 @@ async def web_fetch(url: str) -> str:
 
     使用 httpx.AsyncClient 进行非阻塞 HTTP 请求，避免在 ASGI 事件循环中
     阻塞其他并发请求。处理流程：
-    1. 发送 HTTP GET 请求（User-Agent: Mozilla/5.0，15 秒超时）
-    2. 去除 <script> 和 <style> 标签及其内容
-    3. 去除所有 HTML 标签
-    4. 压缩多余空白字符
-    5. 截断至 5000 字符
+    1. URL 安全校验（SSRF 防护：拒绝私有 IP、云 metadata 端点）
+    2. 发送 HTTP GET 请求（User-Agent: Mozilla/5.0，15 秒超时，不跟随重定向）
+    3. 去除 <script> 和 <style> 标签及其内容
+    4. 去除所有 HTML 标签
+    5. 压缩多余空白字符
+    6. 截断至 5000 字符
 
     Args:
         url: 目标网页的完整 URL（必须包含 http:// 或 https://）
@@ -96,10 +97,17 @@ async def web_fetch(url: str) -> str:
     Returns:
         str: 提取的纯文本内容（最多 5000 字符），失败时返回错误信息
     """
+    # SSRF 防护：URL 安全校验
+    from src.agent.sandbox.net_sandbox import net_sandbox
+    url_result = net_sandbox.validate_url(url)
+    if not url_result.ok:
+        return f"⛔ URL 安全校验未通过: {url_result.message}"
+
+    safe_url = url_result.sanitized_url
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
             resp = await client.get(
-                url, headers={"User-Agent": "Mozilla/5.0"},
+                safe_url, headers={"User-Agent": "Mozilla/5.0"},
             )
             html = resp.text
         # 去除 <script> 标签及其内容（含内联脚本）

@@ -80,7 +80,7 @@ MM-AniPet 是一个**桌面 AI 宠物助手**，由 **C++ Qt6 桌面客户端** 
 │  │  System Prompt (猫娘人格 + CoT 强制 + Few-shot)                         │   │
 │  │       │                                                                │   │
 │  │       ▼                                                                │   │
-│  │  Middleware Chain (10 个中间件，5 个钩子)                                │   │
+│  │  Middleware Chain (10 个中间件，6 个钩子)                                │   │
 │  │       │                                                                │   │
 │  │       ├── before_model: Summary → ToolRetrieval → AgentTrace → LoopDefense  │
 │  │       │                                                                │   │
@@ -96,7 +96,7 @@ MM-AniPet 是一个**桌面 AI 宠物助手**，由 **C++ Qt6 桌面客户端** 
 │  │              tools (并发执行)                                           │   │
 │  │       ┌────────────┼────────────────┐                                  │   │
 │  │       ▼            ▼                ▼                                  │   │
-│  │  原子工具(19)  子图工具(5)     MCP 工具(动态)                            │   │
+│  │  原子工具(19)  子图工具(5)     MCP 工具(动态注入)                        │   │
 │  │  ┌──────────┐ ┌──────────────┐ ┌──────────────┐                        │   │
 │  │  │文件操作 7 │ │query_kb      │ │mcp__fs__*    │                        │   │
 │  │  │Shell   1  │ │ingest_docs   │ │mcp__mem__*   │                        │   │
@@ -254,7 +254,8 @@ class AniPetState(AgentState):    # 继承 langchain AgentState
     _stuck_level: int             # 卡死等级 0-4（LoopDefense 分级干预）
     _trace_records: list          # 每轮 trace 记录（AgentTrace 监控）
     _trace_token_budget_remaining: int  # 会话级剩余 token 预算（默认 100k）
-    _active_tools: list           # 当前轮次 ToolRetrieval 筛选后的活跃工具
+    _active_tools: list           # 当前轮次 ToolRetrieval 筛选后的活跃工具对象
+                                    #   （abefore_model 设置 → awrap_model_call 消费 → LLM 可见）
 ```
 
 ---
@@ -430,7 +431,7 @@ Agent 端: agent_graph (create_agent)  [agent/src/agent/graphs/agent_graph.py:33
   ① 接收消息 → System Prompt 合并历史
   ② before_model 中间件链:
      SummaryMiddleware   → 检查是否需要摘要
-     ToolRetrievalMiddleware → RAG 语义检索筛选相关工具（24→~8）
+     ToolRetrievalMiddleware → RAG 语义检索筛选工具 + MCP 动态注入 + 执行拦截（3 钩子）
      AgentTraceMiddleware → 记录 token 预算
      LoopDefenseMiddleware → 检查步数/哈希/模式
 
@@ -1257,5 +1258,5 @@ cmake --build build
 ---
 
 > **文档维护者**: lfz-coder
-> **最后更新**: 2026-07-13 (v1.2 — findFriend 架构对齐)
+> **最后更新**: 2026-07-17 (v1.3 — MCP 动态注入 + RAG 检索链路修复)
 > **详细文档**: 前端 [frontend/README.md](frontend/README.md) · Agent [agent/README.md](agent/README.md)

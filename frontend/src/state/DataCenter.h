@@ -67,6 +67,11 @@ public:
     QString spinePath() const { return m_spinePath; }
     QString spineCharacter() const { return m_spineCharacter; }
 
+    // ── MCP 配置 ───────────────────────────────────────────
+    void setMCPConfigPath(const QString &path) { m_mcpConfigPath = path; }
+    QString mcpConfigPath() const { return m_mcpConfigPath; }
+    void reloadMCPAsync();  ///< 触发后端 MCP 工具重载
+
     // ── 组件访问（供 MainWindow 组装用）───────────────────
     NetClient *netClient() { return m_netClient; }
     ConversationManager *conversationManager() { return m_conversationMgr; }
@@ -91,6 +96,10 @@ signals:
     void boredomAlert();
     void moodChanged(SpineRenderer::PetState mood);
 
+    // ── MCP 状态 ──────────────────────────────────────────
+    void mcpReloadStarted();
+    void mcpReloadComplete(bool success);
+
 private:
     explicit DataCenter(QObject *parent = nullptr);
     ~DataCenter();
@@ -108,5 +117,6 @@ private:
     QString m_petName;
     QString m_spinePath;
     QString m_spineCharacter;
+    QString m_mcpConfigPath;
     bool m_connected = false;
 };

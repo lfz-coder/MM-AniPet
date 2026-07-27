@@ -26,10 +26,13 @@
 """
 
 import os
+import asyncio
+import logging
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import HumanInTheLoopMiddleware
 from langchain_core.messages import SystemMessage
+from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 
 from src.agent.common.context import ContextSchema
@@ -44,11 +47,15 @@ from src.agent.middleware import (
     ToolGuardMiddleware,
     ToolRetrievalMiddleware,
 )
-from src.agent.middleware.safety_filter import SafetyPreFilterMiddleware
+from src.agent.middleware.safety_filter import SafetyPreFilterMiddleware  # 旧架构，已弃用，保留供参考
+from src.agent.middleware.sandbox_middleware import SandboxMiddleware  # 新架构：统一安全沙箱
 from src.agent.safety import TOOL_RISK
 from src.agent.state import AniPetState
+from src.agent.skills.loader import get_skill_loader, reload_skills
 from src.agent.tools.collection import get_all_tools
 from src.agent.tools.subgraph import get_subgraph_tools
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -174,6 +181,98 @@ tool_calls=[{"name": "search_knowledge_base", "args": {"query": "销售数据"}}
 
 
 # ---------------------------------------------------------------------------
+# MCP 启动初始化 —— 在工具收集之前加载 MCP 工具到缓存
+# ---------------------------------------------------------------------------
+
+def _init_mcp_sync() -> None:
+    """模块导入时同步初始化 MCP 客户端。
+
+    使用 asyncio.run() 在临时 event loop 中运行 MCP 初始化。
+    这在 langgraph dev 中是安全的——模块在 ASGI event loop 启动之前导入。
+
+    永不抛异常——MCP 是增强功能，失败不影响原生工具。
+    """
+    from src.agent.mcp.adapter import ensure_mcp_loaded
+    try:
+        asyncio.run(ensure_mcp_loaded())
+    except RuntimeError:
+        logger.debug("MCP: 跳过同步初始化（event loop 已运行）")
+    except Exception as e:
+        logger.debug("MCP: 初始化失败: %s", e)
+
+_init_mcp_sync()
+
+
+# ---------------------------------------------------------------------------
+# reload_mcp_tools —— 热重载 MCP 工具配置
+# ---------------------------------------------------------------------------
+
+@tool
+async def reload_mcp_tools() -> str:
+    """重新加载 MCP 工具配置。修改 mcp_servers.json 后调用此工具使新配置生效。
+
+    执行流程：
+    1. 断开旧的 MCP 连接
+    2. 重新读取 mcp_servers.json
+    3. 连接新的 MCP Server 并发现工具
+    4. 清除语义缓存（工具集变化后旧缓存无效）
+
+    调用后即可在下一轮对话中使用新的 MCP 工具。
+    """
+    from src.agent.mcp.adapter import reinitialize_mcp
+    success = await reinitialize_mcp()
+    if success:
+        return "MCP 工具配置已重新加载。新的 MCP 工具在下次对话中可用。"
+    return "MCP 重载完成（未发现启用的 MCP 服务器）。"
+
+
+# ---------------------------------------------------------------------------
+# use_skill —— 惰性加载 Skill 完整指令（L2 层触发器）
+# ---------------------------------------------------------------------------
+
+@tool
+async def use_skill(skill_name: str) -> str:
+    """加载指定技能的完整指令文本。
+
+    当你判断当前用户任务匹配某个技能的描述时，**必须先调用此工具**
+    加载该技能的完整指令，然后再按照加载的指令执行任务。
+
+    这是技能系统的第二层（L2）：你在系统提示中看到的只是技能的
+    简短描述（L1 元数据）。调用此工具后，完整的技能指令才会被
+    注入到你的上下文中，你才能在下一轮推理中遵循它们。
+
+    参数:
+        skill_name: 技能名称，如 "brandkit"、"design-taste-frontend"。
+                   必须与系统提示中列出的技能名称完全一致。
+
+    返回:
+        技能的完整指令文本。如果技能不存在，返回错误提示及可用技能列表。
+
+    注意:
+        - 同一个技能在会话中只需加载一次（会被缓存）
+        - 如果技能不存在，会返回可用技能列表供你选择
+        - 加载后请严格遵循技能中的指令执行任务
+    """
+    loader = get_skill_loader()
+    body = loader.load_body(skill_name)
+    if body is None:
+        available = loader.list_skill_names()
+        names_str = "、".join(available) if available else "(无可用技能)"
+        return (
+            f"技能 '{skill_name}' 不存在。\n\n"
+            f"当前可用的技能有：{names_str}\n\n"
+            f"请从上述列表中选择一个技能名称，或直接按常规方式完成任务。"
+        )
+    return (
+        f"# 技能已加载: {body.name}\n\n"
+        f"{body.body}\n\n"
+        f"---\n"
+        f"以上是 '{body.name}' 技能的完整指令。"
+        f"请严格遵循上述指令完成当前任务。"
+    )
+
+
+# ---------------------------------------------------------------------------
 # 工具收集
 # ---------------------------------------------------------------------------
 
@@ -195,6 +294,12 @@ def _collect_all_tools() -> list:
 
     # 二级工具：子图包装（query_knowledge_base, execute_orchestrated_task 等 4 个）
     tools.extend(get_subgraph_tools())
+
+    # MCP 管理工具：热重载 MCP 配置
+    tools.append(reload_mcp_tools)
+
+    # Skill 管理工具：惰性加载技能完整指令（L2 触发器）
+    tools.append(use_skill)
 
     return tools
 
@@ -257,14 +362,20 @@ def _build_system_prompt() -> SystemMessage:
     - Few-shot 示例（正确/错误对照）
     - 错误回传处理指导
     - 人机确认等待指导
+    - 可用技能列表（L1 元数据注入，每个技能约 100 token）
 
     占位符填充策略：
     - {pet_name}: 从上下文传入的宠物名称（默认"小麦"）
     - {home_dir}: 由 create_agent 的 context_schema 在运行时提供
     - {desktop_dir}: 留作模板占位符，agent 实际运行时可通过工具获取
 
+    Skill 系统三层加载：
+    - L1（本函数）：注入 name + description 到系统提示词
+    - L2（use_skill 工具）：模型调用后惰性加载完整 SKILL.md 正文
+    - L3（read_file/run_shell）：执行中按需读取 scripts/ 等配套资源
+
     Returns:
-        SystemMessage: 填充了系统路径的完整系统提示词。
+        SystemMessage: 填充了系统路径和可用技能列表的完整系统提示词。
     """
     home = os.path.expanduser("~")
     desktop = os.path.join(home, "Desktop")
@@ -275,6 +386,12 @@ def _build_system_prompt() -> SystemMessage:
         .replace("{home_dir}", home)
         .replace("{desktop_dir}", desktop)
     )
+
+    # L1 注入：可用技能元数据（name + description，每个约 100 token）
+    skills_text = get_skill_loader().get_available_skills_text()
+    if skills_text:
+        prompt_text += "\n\n" + skills_text
+
     return SystemMessage(content=prompt_text)
 
 
@@ -347,7 +464,8 @@ agent_graph = create_agent(
             interrupt_on=_build_interrupt_on(_all_agent_tools),
             description_prefix="工具执行尚待批准",
         ),
-        SafetyPreFilterMiddleware(),        # 前置阻断: after_model blocked 检测（注册在后 → 先执行）
+        SafetyPreFilterMiddleware(),        # ⚠️ 旧：前置阻断（已弃用，保留供参考）
+        SandboxMiddleware(),                 # ★ 新：统一安全沙箱（能力校验 + 路径检查 + 命令检测 + URL防护 + 审计）
         ToolGuardMiddleware(),              # Layer 3: wrap_tool_call Pydantic 校验
         EmotionMiddleware(),                # 情感解析: after_model → state["emotion"]
     ],

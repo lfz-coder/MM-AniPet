@@ -49,7 +49,9 @@ class AniPetState(AgentState):
         pending_approval: 是否正在等待用户审批（ToolGuardMiddleware 设置）
         approval_id: 当前审批请求的关联 ID
         approval_tool: 等待审批的工具调用详情
-        _active_tools: 当前轮次筛选后的活跃工具列表（ToolRetrievalMiddleware 设置）
+        _active_tools: 当前轮次 RAG 筛选后的活跃工具对象列表
+            （ToolRetrievalMiddleware.abefore_model 设置，
+             awrap_model_call 读取并替换 request.tools —— 实际生效点）
         _approval_response: 用户审批响应（"approved" / "rejected"，前端写入）
 
     死循环治理三道防线字段（LoopDefenseMiddleware 使用）：

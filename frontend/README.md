@@ -577,11 +577,11 @@ frontend/src/
 ├── pet/DragHandler.h/.cpp      # 拖拽/点击手势识别
 ├── ui/ChatWindow.h/.cpp        # 流式对话窗口（Markdown + 思考面板）★ disconnect→connect→call
 ├── ui/ControlPanel.h/.cpp      # 控制面板（横向边栏 + QStackedWidget）
-├── ui/SettingsDialog.h/.cpp    # 设置面板（Spine 角色/情绪映射）
+├── ui/SettingsDialog.h/.cpp    # 设置面板（Spine 角色/情绪映射/MCP 服务器管理）
 ├── ui/KnowledgeWindow.h/.cpp   # 知识库管理（直接调 DataCenter）
 ├── audio/SpeechPlayer.cpp      # WAV 音效 + TTS 语音合成
 ├── audio/VoiceManager.cpp      # 语音唤醒管理
 └── util/ThemeConstants.h       # Cream Latte 设计令牌
 ```
 
-> **文档维护者**: lfz-coder · **最后更新**: 2026-07-13 (v1.2 — findFriend 模式对齐)
+> **文档维护者**: lfz-coder · **最后更新**: 2026-07-17 (v1.3 — MCP 配置 UI)

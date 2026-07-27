@@ -181,6 +181,11 @@ LLM 看到的是扁平的 24 个工具，背后有复杂流水线支撑。
 
 对话摘要、工具筛选、安全审查、错误恢复、情感解析、死循环治理全部通过 `AgentMiddleware` 钩子实现，而非手写节点。标准、可组合、可复用。
 
+`ToolRetrievalMiddleware` 使用 3 个钩子协同工作：
+- **abefore_model**：RAG 语义检索，产出精选工具列表（写入 state）
+- **awrap_model_call**：读检索结果，替换 `request.tools` → LLM 只看到精选工具（实际生效点）
+- **awrap_tool_call**：拦截 `mcp__*` 工具 → MCP adapter 执行（动态注入的工具不在编译时 ToolNode 中）
+
 ### 决策 4：@tool + Pydantic 驱动
 
 Schema 从 Pydantic model 自动生成，运行时参数校验，无需手动维护 JSON Schema。`definitions.py` 作为元数据单一事实来源驱动 RAG 检索和 Schema 增强。
@@ -278,10 +283,16 @@ blocked → 高危操作，直接拒绝
 
 ### 添加新工具
 
-只需两步：
-
+**原生工具**只需两步：
 1. 在 `tools/*.py` 中用 `@tool` + Pydantic `args_schema` 实现
 2. 在 `tools/collection.py` 的 `ALL_TOOLS` 中注册
+3. 在 `tools/definitions.py` 的 `TOOL_DEFINITIONS` 中添加元数据（供 RAG 检索）
+
+**MCP 工具**零代码：
+1. 编辑 `mcp_servers.json` 添加 Server 配置
+2. 设置 `"enabled": true`
+3. 前端点击"重载 MCP 工具"，或调用 `reload_mcp_tools` 工具
+4. 下次对话中 MCP 工具自动可用（经过 RAG 检索 + 动态注入）
 
 ```python
 # tools/my_tools.py
@@ -313,10 +324,15 @@ Agent 收到 POST /runs/stream → agent_graph → SSE 流式返回
 agent_graph = create_agent(...)  [graphs/agent_graph.py:333-354]
 
   编译时:
-    ① 收集 24 个工具:
-       _collect_all_tools()  [agent_graph.py:180-199]
+    ① 收集 25 个工具:
+       _collect_all_tools()  [agent_graph.py]
        ├── get_all_tools()       → 19 个原子工具
-       └── get_subgraph_tools()  →  5 个子图工具
+       ├── get_subgraph_tools()  →  5 个子图工具
+       └── reload_mcp_tools      →  1 个 MCP 管理工具（热重载 MCP 配置）
+
+    ② MCP 初始化（模块导入时）:
+       _init_mcp_sync() → 读取 mcp_servers.json → 连接 MCP Server → 发现工具缓存
+       MCP 工具不编译进图 → 由 ToolRetrievalMiddleware 动态注入
 
     ② 构建系统提示词:
        _build_system_prompt()  [agent_graph.py:252-278]
@@ -378,10 +394,11 @@ model.invoke(messages) → DeepSeek Chat, temperature=0.3
 
 [Step 6] 工具执行
 ───────────────────
-  ToolNode 并发执行所有 tool_calls:
-    ├── 原子工具 → @tool 装饰函数直接执行
-    ├── 子图工具 → LangGraph 子图 ainvoke()
-    └── MCP 工具 → MCP Adapter 转发
+  ToolRetrievalMiddleware.awrap_tool_call 分发:
+    ├── 原子工具 → handler(request) → ToolNode 执行
+    ├── 子图工具 → handler(request) → LangGraph 子图 ainvoke()
+    └── MCP 工具 (mcp__*) → 拦截 → MCP adapter 直接执行
+        （不在编译时 ToolNode 中，由中间件动态处理）
 
   执行结果 → ToolMessage 列表 → 追加到 messages
 
@@ -1070,13 +1087,13 @@ from src.agent.common.context import ContextSchema
 
 agent_graph = create_agent(
     model=model,
-    tools=_collect_all_tools(),         # 24 个工具（19 原子 + 5 子图）
+    tools=_collect_all_tools(),         # 25 个工具（19 原子 + 5 子图 + 1 MCP管理）
     system_prompt=_build_system_prompt(), # 猫娘人格 + CoT + Few-shot
     state_schema=AniPetState,
     context_schema=ContextSchema,
     middleware=[
         SummaryMiddleware(),             # 上下文管理：对话摘要 + Store 持久化
-        ToolRetrievalMiddleware(),       # RAG 工具语义检索 + 筛选（before_model）
+        ToolRetrievalMiddleware(),       # RAG 工具检索 + 动态注入 + MCP 执行（3 钩子）
         AgentTraceMiddleware(),          # Token 预算 + 消耗记录 + 工具计时
         LoopDefenseMiddleware(),         # 死循环治理三道防线
         ErrorRecoveryMiddleware(),       # 错误回传闭环 + 状态反思
@@ -1211,9 +1228,12 @@ register(SkillDef(
 通过 Model Context Protocol 动态发现外部工具：
 
 - **声明式配置**：`mcp_servers.json` 配置，兼容 Claude Desktop 格式
-- **非侵入**：`get_all_tools()` 联合返回原生 + MCP 工具
+- **动态注入**：MCP 工具不编译进图，由 `ToolRetrievalMiddleware.awrap_model_call` 每请求动态注入
+- **RAG 平权**：MCP 工具描述纳入 RAG 检索索引，与原生工具享受同等的智能筛选
+- **中间件执行**：`awrap_tool_call` 拦截 `mcp__*` 调用 → MCP adapter 执行
 - **命名隔离**：`mcp__<server>__<tool>` 格式
-- **优雅降级**：MCP Server 不可用时仅跳过其工具
+- **优雅降级**：MCP Server 不可用时仅跳过其工具，不影响原生工具和 Agent 启动
+- **热重载**：前端触发 `reload_mcp_tools` 工具 → 清缓存 + 重连 → 下次请求生效
 - **默认拒绝原则**：不在 TOOL_RISK 白名单中的 MCP 工具默认需要用户确认
 
 ---
@@ -1423,5 +1443,5 @@ graph.ainvoke(input, config)
 ---
 
 > **文档维护者**: lfz-coder
-> **最后更新**: 2026-07-13 (v1.2 — findFriend 架构对齐)
+> **最后更新**: 2026-07-17 (v1.3 — MCP 动态注入 + RAG 检索链路修复)
 > **项目主文档**: [../README.md](../README.md) · 前端文档: [../frontend/README.md](../frontend/README.md)

@@ -80,26 +80,15 @@ TOOL_BY_NAME: dict[str, BaseTool] = {t.name: t for t in ALL_TOOLS}
 
 
 def get_all_tools() -> list[BaseTool]:
-    """返回所有可用工具对象（原生工具 + MCP 工具）。
+    """返回所有可用工具对象（仅原生工具）。
 
     工具对象可直接传给 model.bind_tools() 用于 LLM function calling。
-    MCP 工具通过 adapter 桥接，与原生工具使用统一的 BaseTool 接口。
+    MCP 工具不再在此合并——由 ToolRetrievalMiddleware 在运行时动态注入。
 
     Returns:
-        list[BaseTool]: 所有可用工具对象列表。
+        list[BaseTool]: 所有原生工具对象列表。
     """
-    tools = list(ALL_TOOLS)
-
-    # MCP 动态工具（增强功能，不可用时返回空列表，不影响原生工具）
-    try:
-        from src.agent.mcp.adapter import get_mcp_tools
-        mcp_tools = get_mcp_tools()
-        if mcp_tools:
-            tools.extend(mcp_tools)
-    except Exception:
-        pass  # MCP 是可选增强，加载失败时静默跳过
-
-    return tools
+    return list(ALL_TOOLS)
 
 
 def get_tools_by_names(names: list[str]) -> list[BaseTool]:

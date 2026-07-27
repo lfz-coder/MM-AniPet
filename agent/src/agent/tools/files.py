@@ -123,6 +123,7 @@ async def write_file(path: str, content: str) -> str:
     - 如果文件不存在 → 自动创建新文件（含父目录）
     - 如果文件已存在 → 内容将被完全替换
     - 自动创建目标路径的所有父目录（mkdir -p 行为）
+    - 单次写入限制：50MB（MAX_WRITE_SIZE），防止磁盘填满攻击
 
     **不要因为文件"还没创建"就去用 run_shell 写文件！**
     本工具本身就是用来创建和写入文件的，不管是新文件还是旧文件都能处理。
@@ -135,7 +136,19 @@ async def write_file(path: str, content: str) -> str:
 
     Returns:
         str: 操作确认信息 —— "✅ 已写入: <绝对路径>"（新建时附带提示）
+
+    Raises:
+        ValueError: 内容超过 50MB 大小限制
     """
+    # 写入大小限制（防止磁盘填满攻击）
+    content_bytes = len(content.encode("utf-8"))
+    if content_bytes > MAX_READ_SIZE:
+        raise ValueError(
+            f"写入内容过大 ({content_bytes // 1024**2}MB)，"
+            f"超过单次写入限制 ({MAX_READ_SIZE // 1024**2}MB)。"
+            f"请拆分为多个小文件或压缩内容后重试。"
+        )
+
     p = _resolve_path(path)
     # 安全检查：如果路径指向已存在的目录，拒绝写入
     if p.exists() and p.is_dir():
@@ -315,6 +328,9 @@ async def delete_file(path: str) -> str:
     if not p.exists():
         raise FileNotFoundError(f"文件不存在: {p}")
     if p.is_dir():
-        raise IsADirectoryError(f"路径是目录而非文件，不支持删除目录: {p}。如需删除目录请使用 run_shell")
+        raise IsADirectoryError(
+            f"路径是目录而非文件，不支持删除: {p}。"
+            f"请使用 list_directory 查看目录内容后，逐个删除其中的文件。"
+        )
     await asyncio.to_thread(os.remove, str(p))
     return f"✅ 已删除: {p}"

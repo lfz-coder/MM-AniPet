@@ -503,6 +503,16 @@ TOOL_DEFINITIONS: list[ToolDefinition] = [
             "最多 2 次迭代，超过后强制返回当前结果（不保证 100% 正确）。"
         ),
     },
+    {
+        "name": "reload_mcp_tools",
+        "category": "system",
+        "risk": "confirm",
+        "description": "重新加载MCP服务器配置，使修改后的 mcp_servers.json 生效。断开旧连接，读取新配置，连接新MCP Server并发现工具。",
+        "usage_scenario": "用户修改了 mcp_servers.json 配置后需要使新配置生效；添加了新的MCP服务器需要加载其工具",
+        "guardrail": "调用后MCP工具集更新，但不会中断当前对话。仅适用MCP Server配置变更场景，不应用作其他用途。",
+        "example": "reload_mcp_tools()",
+        "keywords": ["MCP", "重载", "重新加载", "工具更新", "配置刷新"],
+    },
 ]
 
 
@@ -572,4 +582,17 @@ def get_tool_descriptions_for_embedding() -> list[dict[str, str]]:
             "name": d.get("name", ""),
             "text": "\n".join(text_parts),
         })
+
+    # MCP 动态工具描述（从 MCP adapter 缓存读取，不可用时返回空列表）
+    try:
+        from src.agent.mcp.adapter import get_mcp_tools
+        for t in get_mcp_tools():
+            desc = t.description or f"MCP 外部工具: {t.name}"
+            results.append({
+                "name": t.name,
+                "text": f"工具名: {t.name}\n分类: mcp\n功能: {desc}",
+            })
+    except Exception:
+        pass  # MCP 是可选增强，不可用时不影响原生工具索引
+
     return results

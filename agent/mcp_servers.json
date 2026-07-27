@@ -3,7 +3,6 @@
     "filesystem": {
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "~/Documents"],
-      "enabled": false,
       "tool_risk_overrides": {
         "read_file": "auto",
         "write_file": "confirm",
@@ -13,7 +12,6 @@
     "memory": {
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-memory"],
-      "enabled": false,
       "tool_risk_overrides": {}
     },
     "brave-search": {
@@ -25,6 +23,21 @@
         "search": "confirm",
         "local_search": "confirm"
       }
+    },
+    "zhipu-web-search": {
+      "url": "https://open.bigmodel.cn/api/mcp/web_search/sse?Authorization=24954abb73094d93ae44754bec173cd2.oGI31x1ahGII7Lo0",
+      "tool_risk_overrides": {
+        "web_search": "auto",
+        "web_fetch": "confirm"
+      }
+    },
+    "mcd-mcp": {
+      "transport": "streamable-http",
+      "url": "https://mcp.mcd.cn",
+      "headers": {
+        "Authorization": "Bearer nzNmsYwYDbHxYJvXmB4D4C6bBK1DDHBD"
+      },
+      "tool_risk_overrides": {}
     }
   }
 }

@@ -195,13 +195,29 @@ void MainWindow::setupConnections()
 
     // ── DataCenter → MainWindow（连接状态）──────────────
     connect(dc, &DataCenter::connectionChanged, this,
-            [this](bool ok) {
-        if (ok)
+            [this, cfg](bool ok) {
+        if (ok) {
             m_pet.showBubble(
                 QStringLiteral("已连接到后端 ✅\n可以开始聊天啦~"), 3000);
-        else
+            cfg->setMCPStatus(QStringLiteral("已连接"), true);
+        } else {
             m_pet.showBubble(
                 QStringLiteral("后端未连接喵...\n请运行 langgraph dev"), 4000);
+            cfg->setMCPStatus(QStringLiteral("断开"), false);
+        }
+    });
+
+    // ── MCP 重载 → 气泡提示 ──────────────────────────────
+    connect(dc, &DataCenter::mcpReloadStarted, this, [this]() {
+        m_pet.showBubble(QStringLiteral("正在重载 MCP 工具..."), 4000);
+    });
+
+    connect(dc, &DataCenter::mcpReloadComplete, this,
+            [this](bool success) {
+        if (success)
+            m_pet.showBubble(QStringLiteral("MCP 工具重载完成！"), 3000);
+        else
+            m_pet.showBubble(QStringLiteral("MCP 重载失败，请检查配置"), 4000);
     });
 
     // ── DataCenter → SpeechPlayer ──────────────────────
@@ -247,7 +263,7 @@ void MainWindow::setupConnections()
     });
 
     connect(cfg, &SettingsDialog::settingsChanged, this,
-            [this, cfg](const QJsonObject &c) {
+            [this, cfg, dc](const QJsonObject &c) {
         if (c.contains(QStringLiteral("pet"))) {
             QString nm = c[QStringLiteral("pet")].toObject()
                           .value(QStringLiteral("name")).toString();
@@ -297,6 +313,17 @@ void MainWindow::setupConnections()
                     m_pet.setMoodAnimation(m, ms[k].toString());
             }
         }
+        if (c.contains(QStringLiteral("mcp"))) {
+            QJsonObject m = c[QStringLiteral("mcp")].toObject();
+            QString cp = m.value(QStringLiteral("config_path")).toString();
+            if (!cp.isEmpty())
+                dc->setMCPConfigPath(cp);
+        }
+    });
+
+    // ── SettingsDialog MCP 重载 → DataCenter ──────────
+    connect(cfg, &SettingsDialog::mcpReloadRequested, this, [dc]() {
+        dc->reloadMCPAsync();
     });
 }
 

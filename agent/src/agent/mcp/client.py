@@ -40,7 +40,8 @@ class MCPClientManager:
 
     def __init__(self) -> None:
         self.configs: list[MCPServerConfig] = []
-        self._client: Any = None  # MultiServerMCPClient
+        self._client: Any = None  # MultiServerMCPClient（汇总所有成功的 Server）
+        self._clients: list[Any] = []  # 各 Server 的独立 MultiServerMCPClient（用于 shutdown）
         self._tools: list[Any] = []  # list[BaseTool]
         self._initialized: bool = False
         self._init_error: str = ""
@@ -88,46 +89,59 @@ class MCPClientManager:
             self._initialized = True
             return
 
-        # MultiServerMCPClient 支持 context manager
-        # 但在长期运行的 Agent 中，我们需要手动管理生命周期
-        self._client = MultiServerMCPClient(client_config)
+        # ★ 逐 Server 连接（避免 TaskGroup 的一锅端：一个失败全部没了）
+        all_tools: list[Any] = []
+        all_clients: list[Any] = []
+        errors: list[str] = []
 
-        try:
-            # get_tools() 会连接所有 Server 并发现工具
-            self._tools = await self._client.get_tools()
-        except Exception as e:
-            # 单个或所有 Server 连接失败
-            # MCP 是增强功能，失败不能阻塞 Agent 启动
-            self._init_error = str(e)
-            self._tools = []
-            logger.warning("MCP: Server 连接失败 (%s)，将以无 MCP 模式运行", e)
+        for name, cfg in client_config.items():
+            try:
+                single_client = MultiServerMCPClient({name: cfg})
+                server_tools = await single_client.get_tools()
+                all_tools.extend(server_tools)
+                all_clients.append(single_client)
+                logger.debug("MCP: Server %s 连接成功，%d 个工具",
+                             name, len(server_tools))
+            except Exception as e:
+                err = f"{name}: {e}"
+                errors.append(err)
+                logger.warning("MCP: Server %s 连接失败，跳过: %s", name, e)
 
+        self._tools = all_tools
+        self._clients = all_clients
         self._initialized = True
 
+        if errors:
+            self._init_error = "; ".join(errors)
         if self._tools:
             tool_names = [t.name for t in self._tools]
-            logger.info("MCP: 初始化完成，发现 %d 个工具: %s",
+            logger.info("MCP: 初始化完成，%d/%d Server 成功，发现 %d 个工具: %s",
+                        len(client_config) - len(errors), len(client_config),
                         len(self._tools), tool_names)
         else:
             logger.info("MCP: 初始化完成，未发现 MCP 工具（%s）",
                         self._init_error or "无可用 Server")
 
     async def shutdown(self) -> None:
-        """优雅关闭所有 MCP 连接。
-
-        MultiServerMCPClient 通过 context manager 管理连接，
-        直接调用 close() 或让其被 GC 回收。
-        """
-        if self._client is not None:
+        """优雅关闭所有 MCP 连接。"""
+        for client in self._clients:
             try:
-                # MultiServerMCPClient 的 sessions 可能需要显式关闭
-                if hasattr(self._client, "close"):
-                    await self._client.close()
+                if hasattr(client, "close"):
+                    await client.close()
             except Exception:
                 pass
-            self._client = None
+        self._clients = []
+        self._client = None
         self._tools = []
         self._initialized = False
+
+    async def reinitialize(self) -> None:
+        """关闭现有连接并以最新配置重新初始化。
+
+        适用于 mcp_servers.json 被修改后的热重载场景。
+        """
+        await self.shutdown()
+        await self.initialize()
 
     # ------------------------------------------------------------------
     # 查询接口
@@ -201,3 +215,14 @@ async def shutdown_mcp() -> None:
     if _mcp_manager is not None:
         await _mcp_manager.shutdown()
         _mcp_manager = None
+
+
+async def reset_mcp_manager() -> None:
+    """重置全局 MCP 管理器，强制下次 init_mcp() 重新连接。
+
+    用于热重载：先调 reset_mcp_manager() 再调 init_mcp()。
+    """
+    global _mcp_manager
+    if _mcp_manager is not None:
+        await _mcp_manager.shutdown()
+    _mcp_manager = MCPClientManager()

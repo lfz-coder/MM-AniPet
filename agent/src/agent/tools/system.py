@@ -191,7 +191,8 @@ async def open_application(name: str, args: list = None) -> str:
     """
     def _launch():
         cmd = [name] + (args or [])
-        subprocess.Popen(cmd, shell=True)
+        # 安全：shell=False 避免命令注入，直接执行可执行文件
+        subprocess.Popen(cmd, shell=False)
 
     try:
         await asyncio.to_thread(_launch)

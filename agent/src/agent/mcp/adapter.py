@@ -40,6 +40,36 @@ _mcp_tools_cache: list[BaseTool] | None = None
 _mcp_tool_by_name_cache: dict[str, BaseTool] = {}
 
 
+def reset_mcp_caches() -> None:
+    """清除所有 MCP 适配器缓存，强制下次 ensure_mcp_loaded() 完全重新加载。
+
+    用于热重载场景：修改 mcp_servers.json 后调用此函数使缓存失效。
+    """
+    global _mcp_schemas_cache, _mcp_executors_cache, _mcp_tools_cache
+    global _mcp_tool_by_name_cache, _mcp_risk_cache
+    _mcp_schemas_cache = None
+    _mcp_executors_cache = {}
+    _mcp_tools_cache = None
+    _mcp_tool_by_name_cache = {}
+    _mcp_risk_cache = {}
+
+
+async def reinitialize_mcp() -> bool:
+    """MCP 完整重载：清缓存 → 重置连接 → 重新加载。
+
+    编排 reset_mcp_caches() + reset_mcp_manager() + ensure_mcp_loaded()。
+
+    Returns:
+        True 表示重载后有可用 MCP 工具，False 表示无启用的 MCP Server。
+        永不抛异常——MCP 是增强功能，失败不影响原生工具。
+    """
+    reset_mcp_caches()
+    from src.agent.mcp.client import reset_mcp_manager
+    await reset_mcp_manager()
+    await ensure_mcp_loaded()
+    return len(get_mcp_tools()) > 0
+
+
 async def ensure_mcp_loaded() -> None:
     """确保 MCP 已初始化（惰性加载，首次调用时连接 Server）。
 
@@ -117,19 +147,19 @@ def _build_tool_full_name(server_name: str, tool_name: str) -> str:
     return f"mcp__{server_name}__{tool_name}"
 
 
-def _pydantic_to_json_schema(model: type) -> dict:
-    """将 Pydantic v2 model 转换为 JSON Schema dict。
+def _pydantic_to_json_schema(model_or_dict: Any) -> dict:
+    """将 args_schema 转换为 JSON Schema dict。
 
-    BaseTool.args_schema 是 Pydantic model，包含工具参数定义。
-    转换为标准的 JSON Schema 供 LLM function calling 使用。
-
-    Args:
-        model: Pydantic model 类。
+    兼容两种格式：
+    - Pydantic v2 model → 调用 model_json_schema()
+    - 已经是 dict → 直接返回（某些 MCP Server 返回 raw dict）
 
     Returns:
         JSON Schema dict，与原生工具 schemas 格式一致。
     """
-    schema = model.model_json_schema()
+    if isinstance(model_or_dict, dict):
+        return model_or_dict
+    schema = model_or_dict.model_json_schema()
     # Pydantic 的 JSON Schema 包含 $defs、title 等额外字段，
     # 移除它们以获得更简洁的 schema（类似手写的原生 schema）
     result: dict[str, Any] = {

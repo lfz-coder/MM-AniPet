@@ -4,6 +4,8 @@
 #include "SettingsDialog.h"
 #include "util/ThemeConstants.h"
 
+#include <QCoreApplication>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFormLayout>
@@ -11,6 +13,7 @@
 #include <QHBoxLayout>
 #include <QScrollArea>
 #include <QSet>
+#include <QUrl>
 #include <QVBoxLayout>
 
 // ── 样式 — Cream Latte ─────────────────────────────────────────
@@ -193,6 +196,48 @@ SettingsDialog::SettingsDialog(QWidget *parent)
         mf->addRow(moodLabel(mood), combo);
     }
 
+    // ── MCP 服务器配置
+    m_mcpConfigPathEdit.setPlaceholderText(
+        QStringLiteral("agent/mcp_servers.json（默认 agent/ 目录下）"));
+    m_mcpConfigPathEdit.setStyleSheet(inputStyle());
+    m_mcpEditBtn.setText(QStringLiteral("编辑 JSON"));
+    m_mcpEditBtn.setStyleSheet(cancelBtnStyle());
+    m_mcpEditBtn.setCursor(Qt::PointingHandCursor);
+    m_mcpReloadBtn.setText(QStringLiteral("重载 MCP 工具"));
+    m_mcpReloadBtn.setStyleSheet(saveBtnStyle());
+    m_mcpReloadBtn.setCursor(Qt::PointingHandCursor);
+    m_mcpStatusLabel.setText(QStringLiteral("未连接"));
+    m_mcpStatusLabel.setStyleSheet(
+        QStringLiteral("color:%1;font-size:%2px;")
+        .arg(Theme::kTextMuted, QString::number(Theme::kFontCaption)));
+
+    auto *mcpGroup = new QGroupBox(QStringLiteral("MCP 服务器"));
+    mcpGroup->setStyleSheet(groupBoxStyle());
+    auto *mcpLayout = new QFormLayout(mcpGroup);
+    mcpLayout->setSpacing(Theme::kSpacingSm);
+    mcpLayout->addRow(QStringLiteral("配置文件"), &m_mcpConfigPathEdit);
+    mcpLayout->addRow(QStringLiteral("状态"), &m_mcpStatusLabel);
+
+    auto *mcpBtnRow = new QHBoxLayout();
+    mcpBtnRow->addWidget(&m_mcpEditBtn);
+    mcpBtnRow->addWidget(&m_mcpReloadBtn);
+    mcpLayout->addRow(mcpBtnRow);
+
+    // 编辑按钮 → 用外部编辑器打开 mcp_servers.json
+    connect(&m_mcpEditBtn, &QPushButton::clicked, this, [this]() {
+        QString path = m_mcpConfigPathEdit.text();
+        if (path.isEmpty()) {
+            path = QDir::cleanPath(QCoreApplication::applicationDirPath()
+                    + QStringLiteral("/../../agent/mcp_servers.json"));
+        }
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    });
+
+    // 重载按钮 → 通知 MainWindow 触发后端重载
+    connect(&m_mcpReloadBtn, &QPushButton::clicked, this, [this]() {
+        emit mcpReloadRequested();
+    });
+
     // ── 按钮
     m_saveBtn.setText(QStringLiteral("保存"));
     m_saveBtn.setStyleSheet(saveBtnStyle());
@@ -226,6 +271,7 @@ SettingsDialog::SettingsDialog(QWidget *parent)
     root->addWidget(basicGroup);
     root->addWidget(spineGroup);
     root->addWidget(moodGroup);
+    root->addWidget(mcpGroup);
     root->addLayout(btnRow);
     root->addStretch();
     scroll->setWidget(sw);
@@ -260,6 +306,9 @@ SettingsDialog::SettingsDialog(QWidget *parent)
         for (auto it = m_moodCombos.cbegin(); it != m_moodCombos.cend(); ++it)
             pm[moodKey(it.key())] = it.value()->currentText();
         ch[QStringLiteral("pet_moods")] = pm;
+        QJsonObject mcp;
+        mcp[QStringLiteral("config_path")] = m_mcpConfigPathEdit.text();
+        ch[QStringLiteral("mcp")] = mcp;
         emit settingsChanged(ch);
     });
     connect(&m_cancelBtn, &QPushButton::clicked, this, [this]() {});
@@ -275,6 +324,15 @@ void SettingsDialog::setProvider(const QString &p) {
     if (i >= 0) m_providerCombo.setCurrentIndex(i);
 }
 void SettingsDialog::setApiBase(const QString &b) { m_apiBaseEdit.setText(b); }
+
+void SettingsDialog::setMCPStatus(const QString &status, bool ok)
+{
+    m_mcpStatusLabel.setText(QStringLiteral("状态: ") + status);
+    m_mcpStatusLabel.setStyleSheet(
+        QStringLiteral("color:%1;font-size:%2px;")
+        .arg(ok ? Theme::kAccent : Theme::kTextMuted,
+             QString::number(Theme::kFontCaption)));
+}
 
 void SettingsDialog::setAnimations(const QStringList &names)
 {

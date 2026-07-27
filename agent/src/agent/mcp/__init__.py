@@ -36,6 +36,7 @@ from src.agent.mcp.client import (
     get_mcp_manager,
     init_mcp,
     shutdown_mcp,
+    reset_mcp_manager,
 )
 from src.agent.mcp.adapter import (
     ensure_mcp_loaded,
@@ -45,6 +46,8 @@ from src.agent.mcp.adapter import (
     get_all_mcp_tool_names,
     get_mcp_tools,
     get_mcp_tool_by_name,
+    reset_mcp_caches,
+    reinitialize_mcp,
 )
 
 __all__ = [
@@ -52,6 +55,7 @@ __all__ = [
     "get_mcp_manager",
     "init_mcp",
     "shutdown_mcp",
+    "reset_mcp_manager",
     "ensure_mcp_loaded",
     "get_mcp_schemas",
     "get_mcp_executor",
@@ -59,4 +63,6 @@ __all__ = [
     "get_all_mcp_tool_names",
     "get_mcp_tools",
     "get_mcp_tool_by_name",
+    "reset_mcp_caches",
+    "reinitialize_mcp",
 ]

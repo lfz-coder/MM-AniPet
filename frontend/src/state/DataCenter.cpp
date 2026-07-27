@@ -245,4 +245,19 @@ void DataCenter::loadLocalConfig(const QString &configPath)
 
     m_spinePath = c.value(QStringLiteral("spine_path")).toString();
     m_spineCharacter = c.value(QStringLiteral("spine_character")).toString();
+    m_mcpConfigPath = c.value(QStringLiteral("mcp_config_path")).toString();
+}
+
+// ============================================================================
+// MCP 配置 API
+// ============================================================================
+
+void DataCenter::reloadMCPAsync()
+{
+    emit mcpReloadStarted();
+
+    // 通过 agent 调用 reload_mcp_tools 工具触发后端重载
+    const QString triggerMsg = QStringLiteral(
+        "请调用 reload_mcp_tools 工具重新加载 MCP 配置");
+    m_netClient->sendChatMessage(triggerMsg);
 }

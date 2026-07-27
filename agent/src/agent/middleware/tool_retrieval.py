@@ -416,16 +416,22 @@ def _extract_user_message(messages: list[BaseMessage]) -> str:
 # ==========================================================================
 
 class ToolRetrievalMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
-    """工具检索中间件 —— RAG 驱动的工具筛选 + 语义缓存。
+    """工具检索中间件 —— RAG 驱动的工具筛选 + 语义缓存 + MCP 动态注入。
 
-    在每次 LLM 调用前（before_model），从 22+ 个工具中筛选
+    在每次 LLM 调用前（before_model），从全部工具中筛选
     最相关的 ~8 个，减少 LLM 上下文干扰，提高工具调用准确率。
+
+    三个钩子协同工作：
+        abefore_model:    RAG 检索 → 产出精选工具列表 → 写入 state._active_tools
+        awrap_model_call: 读 _active_tools → 替换 request.tools → LLM 只看到精选工具
+        awrap_tool_call:  拦截 mcp__* 工具 → MCP adapter 执行（不在 ToolNode 中）
 
     设计原则：
         - "少即是多"：只注入相关工具 → 干扰少 → 准确率高
         - "优雅降级"：检索失败时回退到全量工具（保底，不阻塞）
         - "智能跳过"：纯聊天场景可跳过检索、语义缓存命中可跳过 LLM 调用
         - "会话隔离"：不同用户/对话的缓存互不干扰（隐私 + 准确性）
+        - "MCP 平权"：MCP 工具与原生工具经过同一 RAG 管线
 
     新版 API：state_schema = AniPetState 让 state 参数获得完整类型提示。
     """
@@ -459,6 +465,10 @@ class ToolRetrievalMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
             dict | None: 如果筛选了工具，返回 {"_active_tools": [...]}
                          返回 None 表示不做处理（保留全量工具）
         """
+        # 惰性加载 MCP —— 首次请求时在 event loop 内完成初始化
+        from src.agent.mcp.adapter import ensure_mcp_loaded
+        await ensure_mcp_loaded()
+
         messages: list[BaseMessage] = list(state["messages"])
         if not messages:
             return None
@@ -518,3 +528,64 @@ class ToolRetrievalMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
 
         # 步骤 5：将筛选后的工具存入 state
         return {"_active_tools": filtered_tools}
+
+    # =====================================================================
+    # 动态工具注入（awrap_model_call）—— RAG 检索结果在此刻真正生效
+    # =====================================================================
+
+    async def awrap_model_call(self, request, handler):
+        """替换 request.tools 为 RAG 检索筛选后的工具子集。
+
+        RAG 检索命中时：request.tools = RAG 精选工具（含 MCP）
+        RAG 检索跳过时：request.tools = 默认原生工具 + MCP 工具（不丢失外部能力）
+        """
+        active_tools = request.state.get("_active_tools")
+        if active_tools:
+            request = request.override(tools=list(active_tools))
+        else:
+            # RAG 跳过（无用户消息/检索失败）→ 追加 MCP 工具，不让外部能力丢失
+            from src.agent.mcp.adapter import get_mcp_tools
+            mcp = get_mcp_tools()
+            if mcp:
+                request = request.override(tools=list(request.tools) + mcp)
+        return await handler(request)
+
+    # =====================================================================
+    # MCP 工具执行拦截（awrap_tool_call）—— 动态工具不在 ToolNode 中
+    # =====================================================================
+
+    async def awrap_tool_call(self, request, handler):
+        """拦截 MCP 工具调用，委托给 MCP adapter 执行。
+
+        MCP 工具未在 ToolNode 中注册（图编译时只有原生工具），
+        因此必须在此拦截 mcp__* 调用并自行执行。
+
+        原生工具 → handler(request) → ToolNode 正常执行
+        MCP 工具  → MCP executor 直接执行
+        """
+        name = request.tool_call["name"]
+        if name.startswith("mcp__"):
+            from langchain_core.messages import ToolMessage
+            from src.agent.mcp.adapter import get_mcp_executor
+            executor = get_mcp_executor(name)
+            if executor is not None:
+                try:
+                    result = await executor(**request.tool_call["args"])
+                    return ToolMessage(
+                        content=result,
+                        tool_call_id=request.tool_call["id"],
+                        name=name,
+                    )
+                except Exception as e:
+                    return ToolMessage(
+                        content=f"MCP 工具执行失败 [{name}]: {e}",
+                        tool_call_id=request.tool_call["id"],
+                        name=name,
+                    )
+            return ToolMessage(
+                content=f"MCP 工具未找到: {name}",
+                tool_call_id=request.tool_call["id"],
+                name=name,
+            )
+        # 原生工具 → ToolNode 执行
+        return await handler(request)

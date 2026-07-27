@@ -11,7 +11,7 @@
  * 所有业务逻辑（网络、状态、会话）统一走 DataCenter。
  * 对照参考：E:\findFriend\wChat\Client\ChatClient\mainwidget.h
  *
- * @author  AniPet Team
+ * @author  lfz-coder
  * @date    2026
  */
 

@@ -11,8 +11,9 @@
     第二层 - 推理策略层：
         ToolRetrievalMiddleware → RAG 驱动的工具检索，按用户意图筛选 top-K 工具
 
-    第三层 - 执行护栏层（混合 HITL 架构）：
-        SafetyPreFilterMiddleware → after_model blocked 前置阻断（路径黑名单、危险命令）
+    第三层 - 执行护栏层（混合 HITL + 安全沙箱）：
+        SandboxMiddleware → ★ 统一安全沙箱（能力校验 + 路径检查 + 命令检测 + URL防护 + 审计）
+        SafetyPreFilterMiddleware → ⚠️ 旧架构（已弃用，保留供参考）
         官方 HumanInTheLoopMiddleware → after_model interrupt() 人机交互（approve/edit/reject）
         ToolGuardMiddleware → wrap_tool_call Pydantic 参数二次校验
 
@@ -25,16 +26,20 @@
     基础中间件：
         SummaryMiddleware → before_model 对话摘要 + after_agent Store 持久化
 
-混合 HITL 架构执行流程：
+混合 HITL + 安全沙箱执行流程：
 
-    ┌─ after_model（反向执行：Emotion → ToolGuard → SafetyPreFilter → HITL） ─┐
-    │  1. SafetyPreFilterMiddleware  blocked 前置阻断                             │
-    │     ├── blocked → 注入 error ToolMessage（硬阻断，不弹窗）                  │
-    │     └── confirm/auto → 原样放行到下游                                       │
-    │  2. 官方 HumanInTheLoopMiddleware 人机交互（依赖 checkpointer）              │
-    │     ├── interrupt_on[tool]=True → interrupt() 暂停 → approve/edit/reject   │
-    │     └── interrupt_on[tool]=False → 直接放行                                 │
-    └─────────────────────────────────────────────────────────────────────────────┘
+    ┌─ after_model（反向执行）──────────────────────────────────┐
+    │  1. SandboxMiddleware        ★ 统一安全沙箱               │
+    │     ├── 能力表查询 → 未知工具 → blocked                   │
+    │     ├── 路径快速预检 → 黑名单命中 → blocked               │
+    │     ├── 命令危险检测 → 匹配危险模式 → blocked             │
+    │     ├── URL 安全校验 → SSRF 风险 → blocked                │
+    │     └── 全部通过 → 放行                                    │
+    │  2. SafetyPreFilterMiddleware  ⚠️ 旧（保留但冗余）        │
+    │  3. 官方 HumanInTheLoopMiddleware  人机交互                │
+    │     ├── interrupt_on[tool]=True → interrupt() → approve   │
+    │     └── interrupt_on[tool]=False → 直接放行                │
+    └────────────────────────────────────────────────────────────┘
 
 钩子说明：
     before_model  → 在 LLM 调用前执行
@@ -44,13 +49,14 @@
 
 使用方式：
     from langchain.agents.middleware import HumanInTheLoopMiddleware
-    from src.agent.middleware import SafetyPreFilterMiddleware
+    from src.agent.middleware import SandboxMiddleware
 """
 
 from src.agent.middleware.emotion import EmotionMiddleware
 from src.agent.middleware.error_recovery import ErrorRecoveryMiddleware
 from src.agent.middleware.loop_defense import LoopDefenseMiddleware
-from src.agent.middleware.safety_filter import SafetyPreFilterMiddleware
+from src.agent.middleware.safety_filter import SafetyPreFilterMiddleware  # ⚠️ 旧架构，已弃用
+from src.agent.middleware.sandbox_middleware import SandboxMiddleware     # ★ 新架构：统一安全沙箱
 from src.agent.middleware.summary import SummaryMiddleware
 from src.agent.middleware.tool_guard import ToolGuardMiddleware
 from src.agent.middleware.tool_retrieval import ToolRetrievalMiddleware
@@ -61,7 +67,8 @@ __all__ = [
     "EmotionMiddleware",
     "ErrorRecoveryMiddleware",
     "LoopDefenseMiddleware",
-    "SafetyPreFilterMiddleware",
+    "SafetyPreFilterMiddleware",   # ⚠️ 旧架构
+    "SandboxMiddleware",           # ★ 新架构
     "SummaryMiddleware",
     "ToolGuardMiddleware",
     "ToolRetrievalMiddleware",

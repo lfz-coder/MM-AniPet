@@ -44,8 +44,18 @@ class MCPServerConfig:
         self.args = raw.get("args", [])
         self.env = raw.get("env", {})
         self.enabled = raw.get("enabled", True)
-        self.transport = raw.get("transport", "stdio")  # stdio | sse
-        self.url = raw.get("url", "")  # SSE transport 时使用
+        self.url = raw.get("url", "")
+        self.headers = raw.get("headers", {})
+
+        # 传输类型：显式指定 > 自动推断（有 url → sse，无 url → stdio）
+        # 兼容 Claude Desktop 的 "type" 字段
+        explicit = raw.get("transport", "") or raw.get("type", "")
+        if explicit:
+            self.transport = explicit  # stdio | sse | streamable-http
+        elif self.url:
+            self.transport = "sse"  # 有 url 无 transport → 默认 sse
+        else:
+            self.transport = "stdio"
 
         # 工具级风险覆盖
         overrides = raw.get("tool_risk_overrides", {})
@@ -56,14 +66,21 @@ class MCPServerConfig:
 
     def to_client_config(self) -> dict:
         """转换为 langchain-mcp-adapters 的 MultiServerMCPClient 格式。"""
+        # 规范化 transport 名称（兼容 Claude Desktop 的 "streamablehttp"）
+        transport = self.transport
+        if transport == "streamablehttp":
+            transport = "streamable-http"
+
         cfg: dict = {
-            "transport": self.transport,
+            "transport": transport,
         }
-        if self.transport == "stdio":
+        if transport == "stdio":
             cfg["command"] = self.command
             cfg["args"] = self.args
-        elif self.transport == "sse":
+        elif transport in ("sse", "streamable-http"):
             cfg["url"] = self.url
+            if self.headers:
+                cfg["headers"] = self.headers
 
         if self.env:
             cfg["env"] = self.env
@@ -75,7 +92,7 @@ class MCPServerConfig:
             return False
         if self.transport == "stdio":
             return bool(self.command)
-        if self.transport == "sse":
+        if self.transport in ("sse", "streamable-http", "streamablehttp"):
             return bool(self.url)
         return False
 
@@ -154,7 +171,8 @@ def load_config() -> list[MCPServerConfig]:
     # 解析环境变量（在 server 配置的值中）
     raw = _resolve_env_vars(raw)
 
-    servers_raw = raw.get("servers", {})
+    # 兼容 Claude Desktop 格式 ("mcpServers") 和 AniPet 格式 ("servers")
+    servers_raw = raw.get("mcpServers") or raw.get("servers", {})
     configs: list[MCPServerConfig] = []
     for name, server_cfg in servers_raw.items():
         cfg = MCPServerConfig(name, server_cfg)
