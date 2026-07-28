@@ -28,6 +28,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.constants import START, END
 from langgraph.graph import StateGraph
 from langgraph.runtime import Runtime
+from langgraph.config import get_stream_writer
 
 from src.agent.common.context import ContextSchema
 from src.agent.common.llm import model
@@ -62,6 +63,12 @@ async def plan_node(
     """
     task = state.get("task", "")
 
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "plan_node", "stage": "planning", "task": task[:100]})
+    except Exception:
+        pass
+
     # 构造规划提示词：要求 LLM 输出结构化的 JSON 子任务列表
     plan_prompt = f"""你是一个项目规划专家。将以下任务拆解为有序的子任务列表。
 
@@ -91,6 +98,11 @@ async def plan_node(
         # JSON 解析失败时的兜底：将整个任务作为一个子任务
         sub_tasks = [{"id": "1", "description": task, "tools": [], "expected_output": ""}]
 
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "plan_node", "stage": "plan_done", "subtask_count": len(sub_tasks)})
+    except Exception:
+        pass
     return {"sub_tasks": sub_tasks}
 
 
@@ -117,6 +129,12 @@ async def synthesize_node(
     steps = state.get("steps", [])
     task = state.get("task", "")
 
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "synthesize_node", "stage": "synthesizing"})
+    except Exception:
+        pass
+
     # 构造综合提示词
     synthesize_prompt = f"""汇总以下子任务执行结果，生成任务完成总结。
 
@@ -137,6 +155,11 @@ async def synthesize_node(
         # LLM 调用失败时的兜底总结
         answer = f"任务执行完成。共 {len(steps)} 个步骤。错误: {e}"
 
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "synthesize_node", "stage": "done"})
+    except Exception:
+        pass
     return {"final_answer": answer, "done": True}
 
 

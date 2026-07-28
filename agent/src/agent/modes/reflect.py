@@ -29,6 +29,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.constants import START, END
 from langgraph.graph import StateGraph
 from langgraph.runtime import Runtime
+from langgraph.config import get_stream_writer
 
 from src.agent.common.context import ContextSchema
 from src.agent.common.llm import model
@@ -69,6 +70,13 @@ async def reflect_node(
     final_answer = state.get("final_answer", "")
     steps = state.get("steps", [])
     task = state.get("task", "")
+    iteration = state.get("reflection_iteration", 0)
+
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "reflect_node", "stage": "reviewing", "iteration": iteration})
+    except Exception:
+        pass
 
     # 构造审查提示词，包含任务、执行步骤和结果
     # 第五维度（用户满足度）对应四层架构 Layer 4 的状态反思机制
@@ -103,7 +111,6 @@ async def reflect_node(
 
     # 判断审查是否通过（包含 "PASS" 即为通过，不区分大小写）
     passed = "PASS" in notes.upper()
-    iteration = state.get("reflection_iteration", 0)
 
     return {
         "reflection_notes": notes,
@@ -134,6 +141,12 @@ async def refine_node(
     reflection_notes = state.get("reflection_notes", "")
     task = state.get("task", "")
     final_answer = state.get("final_answer", "")
+
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "refine_node", "stage": "refining"})
+    except Exception:
+        pass
 
     # 构造修正提示词：原始任务 + 当前结果 + 审查反馈
     refine_prompt = f"""请修正以下任务结果：

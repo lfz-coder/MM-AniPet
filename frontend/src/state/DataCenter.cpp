@@ -136,9 +136,9 @@ void DataCenter::sendChatMessageAsync(const QString &message)
     m_netClient->sendChatMessage(message);
 }
 
-void DataCenter::resumeRunAsync(bool approved)
+void DataCenter::resumeRunAsync(const QJsonValue &command)
 {
-    m_netClient->resumeRun(approved);
+    m_netClient->resumeRun(command);
 }
 
 void DataCenter::cancelStreamAsync()

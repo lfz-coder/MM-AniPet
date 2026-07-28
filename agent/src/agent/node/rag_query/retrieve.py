@@ -9,8 +9,10 @@
   RAG 查询流水线 → [analyze] → [hyde] → [retrieve] → [rerank] → [compress] → [generate]
 """
 
+import time
 from typing import Any
 
+from langgraph.config import get_stream_writer
 from langgraph.runtime import Runtime
 
 from src.agent.common.context import ContextSchema
@@ -40,6 +42,10 @@ async def retrieve_node(
     Returns:
         dict: retrieved_chunks + query_type 透传。
     """
+    writer = get_stream_writer()
+    writer({"type": "query:stage", "stage": "retrieve", "status": "running",
+            "message": "正在检索知识库...", "timestamp": time.time()})
+
     query = state.get("rewritten_query") or state.get("query", "")
     hypothesis = state.get("hypothesis_answer", "")
     query_type = state.get("query_type", "simple_fact")
@@ -48,6 +54,8 @@ async def retrieve_node(
     keywords = state.get("keywords", [])
 
     if not query:
+        writer({"type": "query:stage", "stage": "retrieve", "status": "completed",
+                "message": "检索完成（无查询）", "timestamp": time.time()})
         return {"retrieved_chunks": [], "error": "No query for retrieval"}
 
     try:
@@ -58,6 +66,7 @@ async def retrieve_node(
                 queries=sub_queries,
                 hypothesis=hypothesis,
                 top_k=15,
+                filter_active=True,
             )
         elif hypothesis:
             # HyDE 增强：假设答案做稠密检索 + 原查询做稀疏检索
@@ -66,15 +75,20 @@ async def retrieve_node(
                 query=query,
                 hypothesis=dense_query,
                 top_k=15,
+                filter_active=True,
             )
         else:
             # 标准混合检索
-            chunks = hybrid_retrieve(query, top_k=15)
+            chunks = hybrid_retrieve(query, top_k=15, filter_active=True)
 
+        writer({"type": "query:stage", "stage": "retrieve", "status": "completed",
+                "message": "检索完成", "timestamp": time.time()})
         return {
             "retrieved_chunks": chunks,
             "query_type": query_type,  # 透传给下游
         }
 
     except Exception as e:
+        writer({"type": "query:stage", "stage": "retrieve", "status": "completed",
+                "message": f"检索失败: {e}", "timestamp": time.time()})
         return {"retrieved_chunks": [], "error": str(e)}

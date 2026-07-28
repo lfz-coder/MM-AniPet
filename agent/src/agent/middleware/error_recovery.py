@@ -234,6 +234,18 @@ class ErrorRecoveryMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
                 if isinstance(content, str) and content.startswith("参数校验失败"):
                     # 递增重试计数
                     counts[retry_key] = retry_count + 1
+                    try:
+                        from langgraph.config import get_stream_writer
+                        writer = get_stream_writer()
+                        writer({
+                            "type": "recovery",
+                            "action": "retry",
+                            "tool": tool_name,
+                            "attempt": retry_count + 1,
+                            "error": content,
+                        })
+                    except Exception:
+                        pass
                     return ToolMessage(
                         content=(
                             f"❌ {content}\n"
@@ -246,6 +258,18 @@ class ErrorRecoveryMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
                 # 检测工具执行错误的标记
                 if isinstance(content, str) and content.startswith("工具执行出错"):
                     counts[retry_key] = retry_count + 1
+                    try:
+                        from langgraph.config import get_stream_writer
+                        writer = get_stream_writer()
+                        writer({
+                            "type": "recovery",
+                            "action": "retry",
+                            "tool": tool_name,
+                            "attempt": retry_count + 1,
+                            "error": content,
+                        })
+                    except Exception:
+                        pass
                     return ToolMessage(
                         content=(
                             f"❌ {content}\n"
@@ -273,6 +297,19 @@ class ErrorRecoveryMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
 
             # 根据错误类型给出不同的修正提示
             hints = _get_error_hints(tool_name, error_type, error_message)
+
+            try:
+                from langgraph.config import get_stream_writer
+                writer = get_stream_writer()
+                writer({
+                    "type": "recovery",
+                    "action": "retry",
+                    "tool": tool_name,
+                    "attempt": retry_count + 1,
+                    "error": f"{error_type}: {error_message}",
+                })
+            except Exception:
+                pass
 
             return ToolMessage(
                 content=(
@@ -383,6 +420,17 @@ class ErrorRecoveryMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
                 "2. 是否还有遗漏的步骤需要补充？\n"
                 "3. 如果已完全解决，直接总结结果即可。如果不够，请继续调用工具补充。"
             )
+
+        try:
+            from langgraph.config import get_stream_writer
+            writer = get_stream_writer()
+            writer({
+                "type": "recovery",
+                "action": "reflection",
+                "reason": "error_review" if has_errors else "success_check",
+            })
+        except Exception:
+            pass
 
         # 通过返回 messages 追加反思提示（作为 HumanMessage 注入下一轮 LLM 推理）
         return {

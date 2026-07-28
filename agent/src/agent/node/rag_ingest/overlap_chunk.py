@@ -32,7 +32,10 @@
 """
 
 import logging
+import time
 from typing import Any
+
+from langgraph.config import get_stream_writer
 
 from langgraph.runtime import Runtime
 
@@ -82,12 +85,40 @@ async def overlap_chunk_node(
     """
     # ---------- 获取上游输出 ----------
     chunks = state.get("chunks", [])
+
+    writer = get_stream_writer()
+
     if not chunks:
+        writer({
+            "type": "ingest:error",
+            "stage": "overlap",
+            "message": "No chunks to overlap",
+            "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+            "timestamp": time.time(),
+        })
         return {"error": "No chunks to overlap", "done": True}
+
+    writer({
+        "type": "ingest:stage",
+        "stage": "overlap",
+        "status": "running",
+        "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+        "progress_pct": 38,
+        "timestamp": time.time(),
+    })
 
     if len(chunks) == 1:
         # 单 chunk → 无相邻块，无需重叠
         logger.info("[overlap] 仅 1 个 chunk，跳过重叠")
+        writer({
+            "type": "ingest:stage",
+            "stage": "overlap",
+            "status": "completed",
+            "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+            "progress_pct": 50,
+            "overlap_ratio": 0.0,
+            "timestamp": time.time(),
+        })
         return {"chunks": chunks}
 
     # ---------- 从 stats 获取策略参数 ----------
@@ -129,6 +160,15 @@ async def overlap_chunk_node(
         f"[overlap] 完成: {len(enriched_chunks)} chunks, "
         f"重叠比例 {overlap_ratio:.1%}, 总重叠 {total_overlap_chars} 字符"
     )
+    writer({
+        "type": "ingest:stage",
+        "stage": "overlap",
+        "status": "completed",
+        "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+        "progress_pct": 50,
+        "overlap_ratio": round(overlap_ratio, 3),
+        "timestamp": time.time(),
+    })
     return {"chunks": enriched_chunks, "stats": stats}
 
 

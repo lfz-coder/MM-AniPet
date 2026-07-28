@@ -23,7 +23,10 @@
 """
 
 import logging
+import time
 from typing import Any
+
+from langgraph.config import get_stream_writer
 
 from langgraph.runtime import Runtime
 
@@ -78,8 +81,27 @@ async def preprocess_doc_node(
     """
     # ---------- 获取上游输出：解析后的 Document 列表 ----------
     docs = state.get("parsed_content", [])
+
+    writer = get_stream_writer()
+
     if not docs:
+        writer({
+            "type": "ingest:error",
+            "stage": "preprocess",
+            "message": "No parsed content to preprocess",
+            "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+            "timestamp": time.time(),
+        })
         return {"error": "No parsed content to preprocess", "done": True}
+
+    writer({
+        "type": "ingest:stage",
+        "stage": "preprocess",
+        "status": "running",
+        "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+        "progress_pct": 12,
+        "timestamp": time.time(),
+    })
 
     logger.info(f"[preprocess] 开始去噪，共 {len(docs)} 页...")
 
@@ -104,4 +126,13 @@ async def preprocess_doc_node(
         f"(移除 {preprocess_stats['removed_pages']} 空页), "
         f"移除 {preprocess_stats['removed_chars']} 个噪声字符"
     )
+    writer({
+        "type": "ingest:stage",
+        "stage": "preprocess",
+        "status": "completed",
+        "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+        "progress_pct": 25,
+        "cleaned_pages": len(cleaned_docs),
+        "timestamp": time.time(),
+    })
     return {"preprocessed_docs": cleaned_docs, "stats": stats}

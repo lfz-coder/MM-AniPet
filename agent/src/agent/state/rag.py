@@ -97,6 +97,14 @@ class RAGIngestState(TypedDict):
             以及其他上游节点写入的统计项。
         done: 摄入流程完成标志。
         error: 摄入过程中的错误信息，无错误时为空字符串。
+        status: 文档摄入状态机。
+            pending → parsing → chunking → embedding → storing → ready / failed。
+        doc_version: 本次摄入生成的文档版本号（新文档为 1，更新递增）。
+        job_id: ingest_jobs 表主键，用于前端进度轮询。
+        active_stage: 当前正在执行的节点名称（如 "parse"、"embed"）。
+        progress_pct: 整体进度百分比（0-100），供前端进度条渲染。
+        stage_progress: 当前阶段的子进度 {"current": N, "total": M}。
+        embed_error: 嵌入阶段的异常信息，供条件路由使用。
     """
     source_paths: list[str]
     doc_type: str
@@ -108,3 +116,11 @@ class RAGIngestState(TypedDict):
     stats: dict
     done: bool
     error: str
+    # ── v2 新增：状态机 + 版本 + 进度 ──
+    status: str
+    doc_version: int
+    job_id: str
+    active_stage: str
+    progress_pct: int
+    stage_progress: dict
+    embed_error: str

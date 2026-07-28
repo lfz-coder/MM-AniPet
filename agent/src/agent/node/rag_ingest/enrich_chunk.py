@@ -30,10 +30,13 @@
     - error（空输入）：错误描述，同时设置 done=True。
 """
 
+import hashlib
 import logging
 import re
+import time
 from typing import Any
 
+from langgraph.config import get_stream_writer
 from langgraph.runtime import Runtime
 
 from src.agent.common.context import ContextSchema
@@ -98,6 +101,16 @@ async def enrich_chunk_node(
     if not chunks:
         return {"error": "No chunks to enrich", "done": True}
 
+    writer = get_stream_writer()
+    writer({
+        "type": "ingest:stage",
+        "stage": "enrich",
+        "status": "running",
+        "doc_path": state.get("stats", {}).get("file_path", ""),
+        "progress_pct": 50,
+        "timestamp": time.time(),
+    })
+
     total = len(chunks)
     logger.info(f"[enrich] 开始增强 {total} 个语义块的元数据...")
 
@@ -130,6 +143,24 @@ async def enrich_chunk_node(
         # ---- 维度 4：关键词提取 ----
         meta["keywords"] = _extract_keywords(content, _MAX_KEYWORDS)
 
+        # ---- 维度 6：稳定锚点 ID（v2 新增）----
+        # 基于 heading_context + page + 段落编号生成稳定锚点
+        # 文档小幅修改时，同名锚点的 chunk 可跨版本匹配
+        heading = meta.get("heading_context", meta.get("heading_path", ""))
+        page = meta.get("page", 0)
+
+        # 尝试识别段落/章节编号（如 "3.1.2" / "第X条" / "1-1"）
+        para_match = re.search(
+            r'(?:^|\n)\s*(?:第[一二三四五六七八九十\d]+[章节条]|'
+            r'\d+[\.\-\、]\d+(?:[\.\-\、]\d+)*)\s*',
+            content
+        )
+        para_id = para_match.group(0).strip() if para_match else f"p{i}"
+
+        anchor_seed = f"{heading}|{page}|{para_id}"
+        anchor_id = hashlib.md5(anchor_seed.encode()).hexdigest()[:12]
+        meta["anchor_id"] = anchor_id
+
         # ---- 维度 5：文档上下文（从已有 metadata 整理）----
         meta["document_title"] = meta.get("title", meta.get("source_file", "未知文档"))
 
@@ -143,6 +174,18 @@ async def enrich_chunk_node(
         f"[enrich] 增强完成: {total} chunks, "
         f"平均 {avg_keywords:.1f} 关键词/chunk"
     )
+
+    writer({
+        "type": "ingest:stage",
+        "stage": "enrich",
+        "status": "completed",
+        "doc_path": state.get("stats", {}).get("file_path", ""),
+        "progress_pct": 62,
+        "avg_keywords": avg_keywords,
+        "chunk_count": total,
+        "timestamp": time.time(),
+    })
+
     return {"chunks": chunks}
 
 

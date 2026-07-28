@@ -36,10 +36,12 @@
 """
 
 import re
+import time
 from typing import Any
 
 from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.runtime import Runtime
+from langgraph.config import get_stream_writer
 
 from src.agent.common.context import ContextSchema
 from src.agent.common.llm import model
@@ -202,6 +204,12 @@ async def hyde_node(
     # ----- 获取查询：优先使用改写后的查询，其次使用原始查询 -----
     query = state.get("rewritten_query") or state.get("query", "")
 
+    try:
+        writer = get_stream_writer()
+        writer({"type": "query:stage", "stage": "hyde", "status": "running", "message": "正在生成搜索假设...", "timestamp": time.time()})
+    except Exception:
+        pass
+
     if not query:
         return {"hypothesis_answer": ""}
 
@@ -218,6 +226,11 @@ async def hyde_node(
             HumanMessage(content=HYDE_PROMPT.format(query=query)),
         ])
         hypothesis = (response.content or "").strip()
+        try:
+            writer = get_stream_writer()
+            writer({"type": "query:stage", "stage": "hyde", "status": "completed", "message": "假设生成完成", "timestamp": time.time()})
+        except Exception:
+            pass
         return {"hypothesis_answer": hypothesis}
     except Exception:
         # ----- HyDE 失败时的降级策略：返回空假设回答 -----

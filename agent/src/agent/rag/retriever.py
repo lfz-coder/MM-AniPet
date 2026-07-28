@@ -349,6 +349,8 @@ def _rrf_fusion(
 
 def hybrid_retrieve(
     query: str, top_k: int = 15, dense_weight: float = 0.6, sparse_weight: float = 0.4,
+    filter_active: bool = True,
+    access_levels: list[str] | None = None,
 ) -> list[dict]:
     """自适应混合检索：根据 query 特征动态调整稠密/稀疏权重。
 
@@ -364,14 +366,23 @@ def hybrid_retrieve(
     参数：
         query: 用户查询文本。
         top_k: 最终返回的结果数量，默认15。
+        filter_active: 是否仅检索活跃文档版本（默认 True）。
+        access_levels: 可选，权限级别白名单。
 
     返回值：
         list[dict]: 加权 RRF 融合后的检索结果列表。
     """
-    return adaptive_hybrid_retrieve(query, top_k=top_k)
+    return adaptive_hybrid_retrieve(
+        query, top_k=top_k,
+        filter_active=filter_active, access_levels=access_levels,
+    )
 
 
-def adaptive_hybrid_retrieve(query: str, top_k: int = 15) -> list[dict]:
+def adaptive_hybrid_retrieve(
+    query: str, top_k: int = 15,
+    filter_active: bool = True,
+    access_levels: list[str] | None = None,
+) -> list[dict]:
     """自适应混合检索 —— 根据 query 特征动态选择稠密/稀疏融合权重。
 
     分类 → 权重映射 → 加权 RRF 融合。
@@ -379,6 +390,8 @@ def adaptive_hybrid_retrieve(query: str, top_k: int = 15) -> list[dict]:
     参数：
         query: 用户查询文本。
         top_k: 最终返回的结果数量，默认15。
+        filter_active: 是否仅检索活跃文档版本（默认 True）。
+        access_levels: 可选，权限级别白名单。
 
     返回值：
         list[dict]: 加权 RRF 融合后的检索结果列表，每项附加 query_type 字段。
@@ -386,8 +399,14 @@ def adaptive_hybrid_retrieve(query: str, top_k: int = 15) -> list[dict]:
     query_type = _classify_query(query)
     weights = QUERY_TYPE_WEIGHTS.get(query_type, QUERY_TYPE_WEIGHTS["mixed"])
 
-    dense_results = retrieve_dense(query, top_k=20)
-    sparse_results = retrieve_sparse(query, top_k=20)
+    dense_results = retrieve_dense(
+        query, top_k=20,
+        filter_active=filter_active, access_levels=access_levels,
+    )
+    sparse_results = retrieve_sparse(
+        query, top_k=20,
+        filter_active=filter_active, access_levels=access_levels,
+    )
 
     results = _weighted_rrf_fusion(
         [dense_results, sparse_results],
@@ -410,6 +429,8 @@ def hyde_hybrid_retrieve(
     top_k: int = 15,
     dense_weight: float = 0.6,
     sparse_weight: float = 0.4,
+    filter_active: bool = True,
+    access_levels: list[str] | None = None,
 ) -> list[dict]:
     """HyDE 增强混合检索：假设答案做稠密检索 + 原始查询做稀疏检索，自适应加权 RRF。
 
@@ -421,6 +442,8 @@ def hyde_hybrid_retrieve(
         query: 原始用户查询（用于稀疏检索 + 自适应分类）。
         hypothesis: LLM 生成的假设性答案（用于稠密检索）。
         top_k: 最终返回的结果数量，默认15。
+        filter_active: 是否仅检索活跃文档版本（默认 True）。
+        access_levels: 可选，权限级别白名单。
 
     返回值：
         list[dict]: 加权 RRF 融合后的检索结果列表。
@@ -428,8 +451,14 @@ def hyde_hybrid_retrieve(
     query_type = _classify_query(query)
     weights = QUERY_TYPE_WEIGHTS.get(query_type, QUERY_TYPE_WEIGHTS["mixed"])
 
-    dense_results = retrieve_dense(hypothesis, top_k=20)
-    sparse_results = retrieve_sparse(query, top_k=20)
+    dense_results = retrieve_dense(
+        hypothesis, top_k=20,
+        filter_active=filter_active, access_levels=access_levels,
+    )
+    sparse_results = retrieve_sparse(
+        query, top_k=20,
+        filter_active=filter_active, access_levels=access_levels,
+    )
 
     results = _weighted_rrf_fusion(
         [dense_results, sparse_results],
@@ -449,6 +478,8 @@ def multi_query_retrieve(
     queries: list[str],
     hypothesis: str = "",
     top_k: int = 15,
+    filter_active: bool = True,
+    access_levels: list[str] | None = None,
 ) -> list[dict]:
     """多查询增强检索：自适应权重 + 多子查询多路 RRF 融合。
 
@@ -459,6 +490,8 @@ def multi_query_retrieve(
         queries: 多个查询变体 / 子查询列表。第一个 query 用于自适应分类。
         hypothesis: HyDE 假设答案（可选，非空时额外增加一路稠密检索）。
         top_k: 最终返回数量。
+        filter_active: 是否仅检索活跃文档版本（默认 True）。
+        access_levels: 可选，权限级别白名单。
 
     Returns:
         list[dict]: 加权 RRF 融合后的检索结果列表。
@@ -473,8 +506,14 @@ def multi_query_retrieve(
     all_weighted: list[tuple[list[dict], float]] = []
 
     for q in queries:
-        dense_r = retrieve_dense(q, top_k=20)
-        sparse_r = retrieve_sparse(q, top_k=20)
+        dense_r = retrieve_dense(
+            q, top_k=20,
+            filter_active=filter_active, access_levels=access_levels,
+        )
+        sparse_r = retrieve_sparse(
+            q, top_k=20,
+            filter_active=filter_active, access_levels=access_levels,
+        )
         if dense_r:
             all_weighted.append((dense_r, weights["dense"]))
         if sparse_r:
@@ -482,7 +521,10 @@ def multi_query_retrieve(
 
     # HyDE 路：假设答案做稠密检索，权重同 dense
     if hypothesis:
-        hyde_dense = retrieve_dense(hypothesis, top_k=20)
+        hyde_dense = retrieve_dense(
+            hypothesis, top_k=20,
+            filter_active=filter_active, access_levels=access_levels,
+        )
         if hyde_dense:
             all_weighted.append((hyde_dense, weights["dense"]))
 
@@ -535,7 +577,11 @@ def _chunks_to_documents(chunks: list[dict]) -> list[Document]:
 
 
 @chain
-def dense_retriever(query: str) -> list[Document]:
+def dense_retriever(
+    query: str,
+    filter_active: bool = True,
+    access_levels: list[str] | None = None,
+) -> list[Document]:
     """@chain 稠密语义检索器 —— 纯向量语义搜索。
 
     基于 Redis 向量存储进行语义相似度搜索，返回 top-20 个最相关的
@@ -551,16 +597,25 @@ def dense_retriever(query: str) -> list[Document]:
 
     参数：
         query: 查询文本字符串。
+        filter_active: 是否仅检索活跃文档版本（默认 True）。
+        access_levels: 可选，权限级别白名单。
 
     返回值：
         list[Document]: 按相似度降序排列的 Document 列表。
     """
-    chunks = retrieve_dense(query, top_k=20)
+    chunks = retrieve_dense(
+        query, top_k=20,
+        filter_active=filter_active, access_levels=access_levels,
+    )
     return _chunks_to_documents(chunks)
 
 
 @chain
-def sparse_retriever(query: str) -> list[Document]:
+def sparse_retriever(
+    query: str,
+    filter_active: bool = True,
+    access_levels: list[str] | None = None,
+) -> list[Document]:
     """@chain 稀疏关键词检索器 —— 基于 PostgreSQL tsquery 的精确关键词匹配。
 
     基于 PostgreSQL tsvector/tsquery 进行全文搜索，使用 ts_rank 评分，
@@ -571,16 +626,25 @@ def sparse_retriever(query: str) -> list[Document]:
 
     参数：
         query: 查询文本字符串。
+        filter_active: 是否仅检索活跃文档版本（默认 True）。
+        access_levels: 可选，权限级别白名单。
 
     返回值：
         list[Document]: 按 BM25 分数降序排列的 Document 列表。
     """
-    chunks = retrieve_sparse(query, top_k=20)
+    chunks = retrieve_sparse(
+        query, top_k=20,
+        filter_active=filter_active, access_levels=access_levels,
+    )
     return _chunks_to_documents(chunks)
 
 
 @chain
-def hybrid_retriever_chain(query: str) -> list[Document]:
+def hybrid_retriever_chain(
+    query: str,
+    filter_active: bool = True,
+    access_levels: list[str] | None = None,
+) -> list[Document]:
     """@chain 混合检索器 —— 稠密 + 稀疏加权融合。
 
     综合 Redis 向量语义检索和 PostgreSQL tsquery 关键词检索的优势，
@@ -597,16 +661,25 @@ def hybrid_retriever_chain(query: str) -> list[Document]:
 
     参数：
         query: 查询文本字符串。
+        filter_active: 是否仅检索活跃文档版本（默认 True）。
+        access_levels: 可选，权限级别白名单。
 
     返回值：
         list[Document]: 按融合分数降序排列的 Document 列表（最多15个）。
     """
-    chunks = hybrid_retrieve(query, top_k=15)
+    chunks = hybrid_retrieve(
+        query, top_k=15,
+        filter_active=filter_active, access_levels=access_levels,
+    )
     return _chunks_to_documents(chunks)
 
 
 @chain
-def hyde_retriever_chain(inputs: dict) -> list[Document]:
+def hyde_retriever_chain(
+    inputs: dict,
+    filter_active: bool = True,
+    access_levels: list[str] | None = None,
+) -> list[Document]:
     """@chain HyDE 增强检索器 —— 使用假设答案增强稠密检索。
 
     接受包含 query 和 hypothesis 的字典，使用假设答案进行稠密检索，
@@ -623,6 +696,8 @@ def hyde_retriever_chain(inputs: dict) -> list[Document]:
         inputs (dict): 包含以下键的字典：
             - query (str): 原始查询文本（用于稀疏检索）
             - hypothesis (str): 假设答案文本（用于稠密检索）
+        filter_active: 是否仅检索活跃文档版本（默认 True）。
+        access_levels: 可选，权限级别白名单。
 
     返回值：
         list[Document]: 按融合分数降序排列的 Document 列表（最多15个）。
@@ -630,9 +705,15 @@ def hyde_retriever_chain(inputs: dict) -> list[Document]:
     query = inputs.get("query", "")
     hypothesis = inputs.get("hypothesis", "")
     if hypothesis:
-        chunks = hyde_hybrid_retrieve(query, hypothesis, top_k=15)
+        chunks = hyde_hybrid_retrieve(
+            query, hypothesis, top_k=15,
+            filter_active=filter_active, access_levels=access_levels,
+        )
     else:
-        chunks = hybrid_retrieve(query, top_k=15)
+        chunks = hybrid_retrieve(
+            query, top_k=15,
+            filter_active=filter_active, access_levels=access_levels,
+        )
     return _chunks_to_documents(chunks)
 
 
@@ -664,9 +745,19 @@ class HybridRetriever(BaseRetriever):
     sparse_weight: float = 0.4
     """稀疏检索的融合权重。"""
 
+    filter_active: bool = True
+    """是否仅检索活跃文档版本（默认 True）。"""
+
+    access_levels: list[str] | None = None
+    """可选，权限级别白名单。"""
+
     def _get_relevant_documents(self, query: str, *, run_manager=None) -> list[Document]:
         """执行自适应混合检索并返回 LangChain Document 列表。"""
-        chunks = hybrid_retrieve(query, top_k=self.top_k)
+        chunks = hybrid_retrieve(
+            query, top_k=self.top_k,
+            filter_active=self.filter_active,
+            access_levels=self.access_levels,
+        )
         return _chunks_to_documents(chunks)
 
 
@@ -689,13 +780,45 @@ class HyDERetriever(BaseRetriever):
     """假设答案文本（由 HyDE 节点生成）。
     若为空字符串，则回退为标准自适应混合检索。"""
 
+    filter_active: bool = True
+    """是否仅检索活跃文档版本（默认 True）。"""
+
+    access_levels: list[str] | None = None
+    """可选，权限级别白名单。"""
+
     def _get_relevant_documents(self, query: str, *, run_manager=None) -> list[Document]:
         """执行 HyDE 增强自适应检索并返回 LangChain Document 列表。"""
         if self.hypothesis:
-            chunks = hyde_hybrid_retrieve(query, self.hypothesis, top_k=self.top_k)
+            chunks = hyde_hybrid_retrieve(
+                query, self.hypothesis, top_k=self.top_k,
+                filter_active=self.filter_active,
+                access_levels=self.access_levels,
+            )
         else:
-            chunks = hybrid_retrieve(query, top_k=self.top_k)
+            chunks = hybrid_retrieve(
+                query, top_k=self.top_k,
+                filter_active=self.filter_active,
+                access_levels=self.access_levels,
+            )
         return _chunks_to_documents(chunks)
+
+
+# ============================================================================
+# anchor_id 去重
+# ============================================================================
+
+
+def _dedup_by_anchor(chunks: list[dict]) -> list[dict]:
+    """相同 anchor_id 只保留最新 doc_version 的 chunk。"""
+    seen: dict[str, tuple[dict, int]] = {}
+    for c in chunks:
+        aid = c.get("metadata", {}).get("anchor_id", "")
+        ver = c.get("metadata", {}).get("doc_version", 1)
+        if not aid:
+            seen[id(c)] = (c, ver)  # 无 anchor → 用对象 id 区分
+        elif aid not in seen or ver > seen[aid][1]:
+            seen[aid] = (c, ver)
+    return [v[0] for v in seen.values()]
 
 
 # ============================================================================

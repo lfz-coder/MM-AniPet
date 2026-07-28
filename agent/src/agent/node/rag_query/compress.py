@@ -11,14 +11,16 @@
 
 import asyncio
 import logging
+import time
 from difflib import SequenceMatcher
 from typing import Any
 
+from langgraph.config import get_stream_writer
 from langgraph.runtime import Runtime
 
 from src.agent.common.context import ContextSchema
 from src.agent.state.rag import RAGState
-from src.agent.rag.retriever import hybrid_retrieve
+from src.agent.rag.retriever import hybrid_retrieve, _dedup_by_anchor
 from src.agent.rag.compressor import compress_context
 
 logger = logging.getLogger(__name__)
@@ -92,6 +94,10 @@ async def compress_node(
     Returns:
         dict: compressed_context + 透传 query_type。
     """
+    writer = get_stream_writer()
+    writer({"type": "query:stage", "stage": "compress", "status": "running",
+            "message": "正在压缩上下文...", "timestamp": time.time()})
+
     chunks = state.get("reranked_chunks") or state.get("retrieved_chunks", [])
 
     if not chunks:
@@ -101,23 +107,32 @@ async def compress_node(
             try:
                 chunks = await asyncio.to_thread(hybrid_retrieve, query, 15)
             except Exception:
+                writer({"type": "query:stage", "stage": "compress", "status": "completed",
+                        "message": "压缩完成（无可用 chunk）", "timestamp": time.time()})
                 return {"compressed_context": "", "error": "No chunks and retrieval failed"}
         if not chunks:
+            writer({"type": "query:stage", "stage": "compress", "status": "completed",
+                    "message": "压缩完成（无可用 chunk）", "timestamp": time.time()})
             return {"compressed_context": "", "error": "No chunks available"}
 
     # ── 1. 语义去重 ──────────────────────────────────────
     deduped = _semantic_dedup(chunks)
 
-    # ── 2. 分数感知排序（优先保留 rerank_score 高的）──
+    # ── 2. anchor_id 去重（相同 anchor 只保留最新版本）──
+    deduped = _dedup_by_anchor(deduped)
+
+    # ── 3. 分数感知排序（优先保留 rerank_score 高的）──
     # Cross-Encoder 分数 > 检索 score，保证最相关的排在前面
     deduped.sort(
         key=lambda c: c.get("rerank_score", c.get("score", 0)),
         reverse=True,
     )
 
-    # ── 3. 压缩格式化 ────────────────────────────────────
+    # ── 4. 压缩格式化 ────────────────────────────────────
     context = compress_context(deduped)
 
+    writer({"type": "query:stage", "stage": "compress", "status": "completed",
+            "message": "压缩完成", "timestamp": time.time()})
     return {
         "compressed_context": context,
         "query_type": state.get("query_type", "simple_fact"),

@@ -9,9 +9,11 @@
   RAG 查询流水线 → [analyze] → [hyde] → [retrieve] → [rerank] → [compress] → [generate]
 """
 
+import time
 from typing import Any
 
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+from langgraph.config import get_stream_writer
 from langgraph.runtime import Runtime
 from langgraph.store.base import BaseStore
 
@@ -72,6 +74,8 @@ async def generate_rag_node(
     Returns:
         dict: answer + done=True + messages。
     """
+    writer = get_stream_writer()
+
     query = state.get("query", "")
     context = state.get("compressed_context", "")
     query_type = state.get("query_type", "simple_fact")
@@ -86,6 +90,9 @@ async def generate_rag_node(
 
     prompt = RAG_GENERATE_PROMPT.format(context=context, style_hint=style_hint)
 
+    writer({"type": "query:stage", "stage": "generate", "status": "running",
+            "message": "正在生成回答...", "timestamp": time.time()})
+
     try:
         response = await model.ainvoke([
             SystemMessage(content=prompt),
@@ -93,6 +100,8 @@ async def generate_rag_node(
         ])
         answer = (response.content or "").strip()
 
+        writer({"type": "query:stage", "stage": "generate", "status": "completed",
+                "message": "回答生成完成", "timestamp": time.time()})
         return {
             "answer": answer,
             "done": True,

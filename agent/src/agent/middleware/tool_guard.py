@@ -249,6 +249,17 @@ class ToolGuardMiddleware(AgentMiddleware):
         # Pydantic 参数校验（唯一职责）
         # ------------------------------------------------------------------
         valid, error_msg = _validate_tool_args(tool, args)
+        try:
+            from langgraph.config import get_stream_writer
+            writer = get_stream_writer()
+            writer({
+                "type": "validation",
+                "tool": tool_name,
+                "result": "pass" if valid else "fail",
+                "errors": [error_msg] if not valid else [],
+            })
+        except Exception:
+            pass
         if not valid:
             # 参数不合法 → 返回 ToolMessage 错误信息给 LLM
             # ErrorRecoveryMiddleware（wrap_tool_call 内层）会检测

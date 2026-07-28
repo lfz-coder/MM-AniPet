@@ -94,17 +94,16 @@ void NetClient::cancelStream()
 // ============================================================================
 // resumeRun —— 恢复中断的审批流程
 // ============================================================================
-void NetClient::resumeRun(bool approved)
+void NetClient::resumeRun(const QJsonValue &command)
 {
     cancelStream();
 
     QJsonObject body;
     body[QStringLiteral("assistant_id")] = QStringLiteral("agent");
 
-    QJsonObject command;
-    command[QStringLiteral("resume")] = approved
-        ? QJsonValue(QStringLiteral("approved")) : QJsonValue();
-    body[QStringLiteral("command")] = command;
+    QJsonObject cmd;
+    cmd[QStringLiteral("resume")] = command;
+    body[QStringLiteral("command")] = cmd;
 
     QJsonObject configurable;
     configurable[QStringLiteral("thread_id")] = m_threadId;
@@ -114,7 +113,8 @@ void NetClient::resumeRun(bool approved)
 
     QJsonArray streamMode;
     streamMode.append(QStringLiteral("messages"));
-    streamMode.append(QStringLiteral("events"));
+    streamMode.append(QStringLiteral("updates"));
+    streamMode.append(QStringLiteral("custom"));
     body[QStringLiteral("stream_mode")] = streamMode;
 
     QString endpoint = QStringLiteral("/threads/%1/runs/stream").arg(m_threadId);
@@ -161,7 +161,8 @@ void NetClient::sendChatMessage(const QString &message)
 
     QJsonArray streamMode;
     streamMode.append(QStringLiteral("messages"));
-    streamMode.append(QStringLiteral("events"));
+    streamMode.append(QStringLiteral("updates"));
+    streamMode.append(QStringLiteral("custom"));
 
     QJsonObject body;
     body[QStringLiteral("assistant_id")] = QStringLiteral("agent");
@@ -343,39 +344,293 @@ void NetClient::processSseEvent(const QString &eventType, const QString &data)
         return;
     }
 
-    // ── events: 工具调用等运行时事件 ──────────────────────
-    if (eventType == QStringLiteral("events")) {
+    // ── updates: 状态更新（含 __interrupt__ 检测）─────────
+    if (eventType == QStringLiteral("updates")) {
         QJsonParseError err;
         QJsonDocument doc = QJsonDocument::fromJson(data.toUtf8(), &err);
         if (err.error != QJsonParseError::NoError) return;
 
-        QJsonObject evt = doc.object();
-        QString eventName = evt.value(QStringLiteral("event")).toString();
-        QString toolName = evt.value(QStringLiteral("name")).toString();
+        QJsonObject updates = doc.object();
 
-        if (eventName == QStringLiteral("on_chat_model_start")) {
-            if (m_dataCenter)
-                emit m_dataCenter->agentEvent(
-                    QStringLiteral("agent_think"), QJsonObject());
-        } else if (eventName == QStringLiteral("on_tool_start")) {
+        // ★ 优先检测 __interrupt__（LangGraph HITL 规范）
+        if (updates.contains(QStringLiteral("__interrupt__"))) {
+            QJsonArray interrupts = updates[QStringLiteral("__interrupt__")].toArray();
+            if (!interrupts.isEmpty()) {
+                // 取第一个 interrupt（单中断场景最常见）
+                QJsonObject first = interrupts.first().toObject();
+                QJsonValue interruptValue = first.value(QStringLiteral("value"));
+
+                QJsonObject evtData;
+                // interrupt ID：LangGraph 自动生成或用户指定
+                QString interruptId = first.value(QStringLiteral("id")).toString();
+                if (interruptId.isEmpty())
+                    interruptId = QStringLiteral("approve-%1").arg(m_threadId);
+
+                evtData[QStringLiteral("approval_id")] = interruptId;
+
+                if (interruptValue.isObject()) {
+                    QJsonObject iv = interruptValue.toObject();
+                    // 提取工具名（兼容多种字段名）
+                    QString toolName = iv.value(QStringLiteral("action")).toString();
+                    if (toolName.isEmpty())
+                        toolName = iv.value(QStringLiteral("tool")).toString();
+                    if (toolName.isEmpty())
+                        toolName = iv.value(QStringLiteral("name")).toString();
+                    if (toolName.isEmpty())
+                        toolName = QStringLiteral("tool_approval");
+                    evtData[QStringLiteral("tool")] = toolName;
+
+                    // 只传核心字段（action/description/args），不传整坨 JSON
+                    QJsonObject core;
+                    core[QStringLiteral("action")] = toolName;
+                    if (iv.contains(QStringLiteral("description")))
+                        core[QStringLiteral("description")] = iv[QStringLiteral("description")];
+                    if (iv.contains(QStringLiteral("args")))
+                        core[QStringLiteral("args")] = iv[QStringLiteral("args")];
+                    // 兼容 actions 数组格式（取第一个）
+                    if (iv.contains(QStringLiteral("actions"))) {
+                        QJsonArray acts = iv[QStringLiteral("actions")].toArray();
+                        if (!acts.isEmpty()) {
+                            QJsonObject a0 = acts.first().toObject();
+                            if (core[QStringLiteral("action")].toString() == toolName
+                                && a0.contains(QStringLiteral("action")))
+                                core[QStringLiteral("action")] = a0[QStringLiteral("action")];
+                            if (!core.contains(QStringLiteral("description"))
+                                && a0.contains(QStringLiteral("description")))
+                                core[QStringLiteral("description")] = a0[QStringLiteral("description")];
+                            if (!core.contains(QStringLiteral("args"))
+                                && a0.contains(QStringLiteral("args")))
+                                core[QStringLiteral("args")] = a0[QStringLiteral("args")];
+                        }
+                    }
+                    evtData[QStringLiteral("params")] = QString::fromUtf8(
+                        QJsonDocument(core).toJson(QJsonDocument::Compact));
+                } else if (interruptValue.isString()) {
+                    evtData[QStringLiteral("tool")] = QStringLiteral("interrupt");
+                    QJsonObject core;
+                    core[QStringLiteral("action")] = QStringLiteral("interrupt");
+                    core[QStringLiteral("description")] = interruptValue.toString();
+                    evtData[QStringLiteral("params")] = QString::fromUtf8(
+                        QJsonDocument(core).toJson(QJsonDocument::Compact));
+                } else {
+                    evtData[QStringLiteral("tool")] = QStringLiteral("interrupt");
+                    evtData[QStringLiteral("params")] = QStringLiteral("{}");
+                }
+                if (m_dataCenter)
+                    emit m_dataCenter->agentEvent(
+                        QStringLiteral("agent_confirm_required"), evtData);
+            }
+            // 继续处理 updates 中的其他 key（如 messages / 节点状态等）
+        }
+
+        // 发射常规节点状态更新（跳过 __interrupt__ 和 __metadata__）
+        for (auto it = updates.begin(); it != updates.end(); ++it) {
+            QString key = it.key();
+            if (key == QStringLiteral("__interrupt__")
+                || key == QStringLiteral("__metadata__"))
+                continue;
             QJsonObject d;
-            d[QStringLiteral("tool")] = toolName;
-            QJsonObject inputData = evt.value(QStringLiteral("data")).toObject()
-                                    .value(QStringLiteral("input")).toObject();
-            d[QStringLiteral("params")] = QString::fromUtf8(
-                QJsonDocument(inputData).toJson(QJsonDocument::Compact));
+            d[QStringLiteral("node")] = key;
+            d[QStringLiteral("updates")] = it.value();
             if (m_dataCenter)
                 emit m_dataCenter->agentEvent(
-                    QStringLiteral("agent_executing"), d);
-        } else if (eventName == QStringLiteral("on_tool_end")) {
+                    QStringLiteral("agent_state_update"), d);
+        }
+        return;
+    }
+
+    // ── custom: 中间件自定义事件（6 种 phase）─────────────
+    if (eventType == QStringLiteral("custom")) {
+        QJsonParseError err;
+        QJsonDocument doc = QJsonDocument::fromJson(data.toUtf8(), &err);
+        if (err.error != QJsonParseError::NoError) return;
+
+        QJsonObject custom = doc.object();
+        QString topType = custom.value(QStringLiteral("type")).toString();
+
+        if (topType == QStringLiteral("step")) {
+            QString phase = custom.value(QStringLiteral("phase")).toString();
             QJsonObject d;
-            d[QStringLiteral("tool")] = toolName;
-            QString output = evt.value(QStringLiteral("data")).toObject()
-                             .value(QStringLiteral("output")).toString();
-            d[QStringLiteral("result")] = output.left(200);
+
+            if (phase == QStringLiteral("model_start")) {
+                // LLM 推理开始
+                if (m_dataCenter)
+                    emit m_dataCenter->agentEvent(
+                        QStringLiteral("agent_think"), QJsonObject());
+            } else if (phase == QStringLiteral("model_end")) {
+                // LLM 推理完成（含 token 统计）
+                QJsonObject tokens = custom.value(QStringLiteral("tokens")).toObject();
+                d[QStringLiteral("input_tokens")] = tokens.value(QStringLiteral("input"));
+                d[QStringLiteral("output_tokens")] = tokens.value(QStringLiteral("output"));
+                d[QStringLiteral("total_tokens")] = tokens.value(QStringLiteral("total"));
+                d[QStringLiteral("latency_ms")] = custom.value(QStringLiteral("latency_ms"));
+                d[QStringLiteral("tool_calls_count")] = custom.value(QStringLiteral("tool_calls_count"));
+                if (m_dataCenter)
+                    emit m_dataCenter->agentEvent(
+                        QStringLiteral("agent_model_done"), d);
+            } else if (phase == QStringLiteral("tool")) {
+                // 工具执行完成
+                d[QStringLiteral("tool")] = custom.value(QStringLiteral("name"));
+                d[QStringLiteral("status")] = custom.value(QStringLiteral("status"));
+                d[QStringLiteral("preview")] = custom.value(QStringLiteral("preview"));
+                d[QStringLiteral("latency_ms")] = custom.value(QStringLiteral("latency_ms"));
+                if (m_dataCenter)
+                    emit m_dataCenter->agentEvent(
+                        QStringLiteral("agent_tool_done"), d);
+            } else if (phase == QStringLiteral("emotion")) {
+                // 情感解析结果
+                d[QStringLiteral("emotion")] = custom.value(QStringLiteral("emotion"));
+                if (m_dataCenter)
+                    emit m_dataCenter->agentEvent(
+                        QStringLiteral("agent_emotion"), d);
+            } else if (phase == QStringLiteral("defense")) {
+                // 死循环防御介入
+                d[QStringLiteral("level")] = custom.value(QStringLiteral("level"));
+                d[QStringLiteral("step")] = custom.value(QStringLiteral("step"));
+                if (m_dataCenter)
+                    emit m_dataCenter->agentEvent(
+                        QStringLiteral("agent_defense"), d);
+            } else if (phase == QStringLiteral("context")) {
+                // 上下文窗口统计
+                d[QStringLiteral("current_tokens")] = custom.value(QStringLiteral("current_tokens"));
+                d[QStringLiteral("max_tokens")] = custom.value(QStringLiteral("max_tokens"));
+                d[QStringLiteral("turns")] = custom.value(QStringLiteral("turns"));
+                if (m_dataCenter)
+                    emit m_dataCenter->agentEvent(
+                        QStringLiteral("agent_context"), d);
+            }
+        }
+        // ── v2 新增：非 step 格式的自定义事件 ─────────────
+        // 这些事件来自 tools / mode nodes / RAG nodes 的 get_stream_writer()
+        else if (topType == QStringLiteral("tool_progress")) {
+            // 工具执行进度（shell/web_search/rag_search/...）
+            QJsonObject td;
+            td[QStringLiteral("tool")] = custom.value(QStringLiteral("tool"));
+            td[QStringLiteral("stage")] = custom.value(QStringLiteral("stage"));
+            // 转发各工具的特定字段
+            if (custom.contains(QStringLiteral("command")))
+                td[QStringLiteral("command")] = custom.value(QStringLiteral("command"));
+            if (custom.contains(QStringLiteral("query")))
+                td[QStringLiteral("query")] = custom.value(QStringLiteral("query"));
+            if (custom.contains(QStringLiteral("candidates")))
+                td[QStringLiteral("candidates")] = custom.value(QStringLiteral("candidates"));
+            if (custom.contains(QStringLiteral("chunks")))
+                td[QStringLiteral("chunks")] = custom.value(QStringLiteral("chunks"));
+            if (custom.contains(QStringLiteral("result_len")))
+                td[QStringLiteral("result_len")] = custom.value(QStringLiteral("result_len"));
+            if (custom.contains(QStringLiteral("results")))
+                td[QStringLiteral("results")] = custom.value(QStringLiteral("results"));
+            if (custom.contains(QStringLiteral("scanned")))
+                td[QStringLiteral("scanned")] = custom.value(QStringLiteral("scanned"));
+            if (custom.contains(QStringLiteral("total")))
+                td[QStringLiteral("total")] = custom.value(QStringLiteral("total"));
+            if (custom.contains(QStringLiteral("matches")))
+                td[QStringLiteral("matches")] = custom.value(QStringLiteral("matches"));
+            if (custom.contains(QStringLiteral("typed")))
+                td[QStringLiteral("typed")] = custom.value(QStringLiteral("typed"));
+            if (custom.contains(QStringLiteral("exit_code")))
+                td[QStringLiteral("exit_code")] = custom.value(QStringLiteral("exit_code"));
+            if (custom.contains(QStringLiteral("elapsed_ms")))
+                td[QStringLiteral("elapsed_ms")] = custom.value(QStringLiteral("elapsed_ms"));
+            if (custom.contains(QStringLiteral("error")))
+                td[QStringLiteral("error")] = custom.value(QStringLiteral("error"));
             if (m_dataCenter)
                 emit m_dataCenter->agentEvent(
-                    QStringLiteral("agent_executed"), d);
+                    QStringLiteral("agent_tool_progress"), td);
+
+        } else if (topType == QStringLiteral("shell_output")) {
+            // Shell 实时输出流
+            QJsonObject so;
+            so[QStringLiteral("stream")] = custom.value(QStringLiteral("stream"));
+            so[QStringLiteral("line")] = custom.value(QStringLiteral("line"));
+            if (m_dataCenter)
+                emit m_dataCenter->agentEvent(
+                    QStringLiteral("agent_shell_output"), so);
+
+        } else if (topType == QStringLiteral("mode_stage")) {
+            // Mode 子图阶段
+            QJsonObject md;
+            md[QStringLiteral("mode")] = custom.value(QStringLiteral("mode"));
+            md[QStringLiteral("stage")] = custom.value(QStringLiteral("stage"));
+            if (custom.contains(QStringLiteral("task")))
+                md[QStringLiteral("task")] = custom.value(QStringLiteral("task"));
+            if (custom.contains(QStringLiteral("subtasks")))
+                md[QStringLiteral("subtasks")] = custom.value(QStringLiteral("subtasks"));
+            if (custom.contains(QStringLiteral("experts")))
+                md[QStringLiteral("experts")] = custom.value(QStringLiteral("experts"));
+            if (custom.contains(QStringLiteral("iteration")))
+                md[QStringLiteral("iteration")] = custom.value(QStringLiteral("iteration"));
+            if (custom.contains(QStringLiteral("tool")))
+                md[QStringLiteral("tool")] = custom.value(QStringLiteral("tool"));
+            if (custom.contains(QStringLiteral("step")))
+                md[QStringLiteral("step")] = custom.value(QStringLiteral("step"));
+            if (custom.contains(QStringLiteral("summary_len")))
+                md[QStringLiteral("summary_len")] = custom.value(QStringLiteral("summary_len"));
+            if (m_dataCenter)
+                emit m_dataCenter->agentEvent(
+                    QStringLiteral("agent_mode_stage"), md);
+
+        } else if (topType == QStringLiteral("query:stage") || topType == QStringLiteral("query:result")) {
+            // RAG 查询阶段 / 结果摘要
+            // 复用 agent_state_update 信号让前端展示
+            QJsonObject qd;
+            qd[QStringLiteral("node")] = topType;
+            qd[QStringLiteral("updates")] = custom;
+            if (m_dataCenter)
+                emit m_dataCenter->agentEvent(
+                    QStringLiteral("agent_state_update"), qd);
+
+        } else if (topType == QStringLiteral("ingest:stage")) {
+            // RAG 摄入阶段
+            QJsonObject id;
+            id[QStringLiteral("node")] = QStringLiteral("rag_ingest");
+            id[QStringLiteral("updates")] = custom;
+            if (m_dataCenter)
+                emit m_dataCenter->agentEvent(
+                    QStringLiteral("agent_ingest_progress"), id);
+
+        } else if (topType == QStringLiteral("ingest:chunk_progress")) {
+            // RAG 嵌入进度
+            QJsonObject ip;
+            ip[QStringLiteral("current")] = custom.value(QStringLiteral("current"));
+            ip[QStringLiteral("total")] = custom.value(QStringLiteral("total"));
+            ip[QStringLiteral("progress_pct")] = custom.value(QStringLiteral("progress_pct"));
+            if (m_dataCenter)
+                emit m_dataCenter->agentEvent(
+                    QStringLiteral("agent_ingest_progress"), ip);
+
+        } else if (topType == QStringLiteral("ingest:error")) {
+            // RAG 摄入错误
+            if (m_dataCenter)
+                emit m_dataCenter->agentEvent(
+                    QStringLiteral("agent_ingest_error"), custom);
+
+        } else if (topType == QStringLiteral("retrieval")) {
+            // 工具检索缓存
+            QJsonObject rd;
+            rd[QStringLiteral("cache")] = custom.value(QStringLiteral("cache"));
+            rd[QStringLiteral("tool_count")] = custom.value(QStringLiteral("tool_count"));
+            if (m_dataCenter)
+                emit m_dataCenter->agentEvent(
+                    QStringLiteral("agent_retrieval"), rd);
+
+        } else if (topType == QStringLiteral("validation")) {
+            // 参数校验
+            if (m_dataCenter)
+                emit m_dataCenter->agentEvent(
+                    QStringLiteral("agent_validation"), custom);
+
+        } else if (topType == QStringLiteral("recovery")) {
+            // 错误恢复（重试/反思）
+            if (m_dataCenter)
+                emit m_dataCenter->agentEvent(
+                    QStringLiteral("agent_recovery"), custom);
+
+        } else if (topType == QStringLiteral("sandbox")) {
+            // 沙箱决策
+            if (m_dataCenter)
+                emit m_dataCenter->agentEvent(
+                    QStringLiteral("agent_sandbox"), custom);
         }
         return;
     }

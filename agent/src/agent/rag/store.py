@@ -324,7 +324,7 @@ def _init_schema(conn) -> None:
             except Exception:
                 pass
 
-            # ── documents 表 ──
+            # ── documents 表（v2：含版本管控 + 状态机 + 权限字段）──
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS documents (
                     doc_id TEXT PRIMARY KEY,
@@ -334,11 +334,20 @@ def _init_schema(conn) -> None:
                     total_pages INTEGER DEFAULT 0,
                     total_chunks INTEGER DEFAULT 0,
                     imported_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    file_hash TEXT DEFAULT ''
+                    file_hash TEXT DEFAULT '',
+                    version INTEGER DEFAULT 1,
+                    status TEXT DEFAULT 'ready',
+                    is_active BOOLEAN DEFAULT TRUE,
+                    error_message TEXT DEFAULT '',
+                    access_level TEXT DEFAULT 'public',
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
 
-            # ── chunks 表（含稠密向量持久化列）──
+            # ── documents 表迁移：为已有数据库补全新列 ──
+            _migrate_documents_table(cur)
+
+            # ── chunks 表（v2：含稠密向量 + 锚点 + 版本号）──
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS chunks (
                     chunk_id TEXT PRIMARY KEY,
@@ -354,7 +363,45 @@ def _init_schema(conn) -> None:
                     fts_vector tsvector GENERATED ALWAYS AS (
                         to_tsvector('simple', content)
                     ) STORED,
-                    embedding vector
+                    embedding vector,
+                    anchor_id TEXT DEFAULT '',
+                    doc_version INTEGER DEFAULT 1
+                )
+            """)
+
+            # ── chunks 表迁移：为已有数据库补全新列 ──
+            _migrate_chunks_table(cur)
+
+            # ── ingest_jobs 表（进度追踪）──
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS ingest_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    doc_id TEXT REFERENCES documents(doc_id) ON DELETE CASCADE,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    stage TEXT DEFAULT '',
+                    progress_pct INTEGER DEFAULT 0,
+                    total_chunks INTEGER DEFAULT 0,
+                    completed_chunks INTEGER DEFAULT 0,
+                    started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    completed_at TIMESTAMP,
+                    error_message TEXT DEFAULT ''
+                )
+            """)
+
+            # ── dead_letter_queue 表（失败任务队列）──
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS dead_letter_queue (
+                    id SERIAL PRIMARY KEY,
+                    job_id TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    error_message TEXT NOT NULL,
+                    payload JSONB,
+                    retry_count INTEGER DEFAULT 0,
+                    max_retries INTEGER DEFAULT 3,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_retry_at TIMESTAMP
                 )
             """)
 
@@ -364,6 +411,15 @@ def _init_schema(conn) -> None:
                 "CREATE INDEX IF NOT EXISTS idx_chunks_fts ON chunks USING GIN(fts_vector)",
                 "CREATE INDEX IF NOT EXISTS idx_documents_file_hash ON documents(file_hash)",
                 "CREATE INDEX IF NOT EXISTS idx_documents_imported_at ON documents(imported_at DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_documents_is_active ON documents(is_active)",
+                "CREATE INDEX IF NOT EXISTS idx_documents_status ON documents(status)",
+                "CREATE INDEX IF NOT EXISTS idx_documents_access_level ON documents(access_level)",
+                "CREATE INDEX IF NOT EXISTS idx_chunks_anchor ON chunks(anchor_id)",
+                "CREATE INDEX IF NOT EXISTS idx_chunks_doc_version ON chunks(doc_version)",
+                "CREATE INDEX IF NOT EXISTS idx_ingest_jobs_doc_id ON ingest_jobs(doc_id)",
+                "CREATE INDEX IF NOT EXISTS idx_ingest_jobs_status ON ingest_jobs(status)",
+                "CREATE INDEX IF NOT EXISTS idx_dlq_doc_id ON dead_letter_queue(doc_id)",
+                "CREATE INDEX IF NOT EXISTS idx_dlq_retry_count ON dead_letter_queue(retry_count)",
             ]:
                 try:
                     cur.execute(idx_sql)
@@ -382,6 +438,45 @@ def _init_schema(conn) -> None:
 
     finally:
         conn.autocommit = prev_autocommit
+
+def _safe_add_column(cur, table: str, column: str, definition: str) -> bool:
+    """安全添加列 —— 忽略已存在的列。返回 True 表示实际新增了列。"""
+    try:
+        cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        return True
+    except Exception:
+        # 列已存在或其他 DDL 错误 → 静默跳过
+        conn = cur.connection
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+
+
+def _migrate_documents_table(cur) -> None:
+    """为已有 documents 表补全 v2 新增列（幂等迁移）。"""
+    migrations = [
+        ("version", "INTEGER DEFAULT 1"),
+        ("status", "TEXT DEFAULT 'ready'"),
+        ("is_active", "BOOLEAN DEFAULT TRUE"),
+        ("error_message", "TEXT DEFAULT ''"),
+        ("access_level", "TEXT DEFAULT 'public'"),
+        ("updated_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+    ]
+    for col, defn in migrations:
+        _safe_add_column(cur, "documents", col, defn)
+
+
+def _migrate_chunks_table(cur) -> None:
+    """为已有 chunks 表补全 v2 新增列（幂等迁移）。"""
+    migrations = [
+        ("anchor_id", "TEXT DEFAULT ''"),
+        ("doc_version", "INTEGER DEFAULT 1"),
+    ]
+    for col, defn in migrations:
+        _safe_add_column(cur, "chunks", col, defn)
+
 
 def _get_vector_store():
     """
@@ -478,68 +573,73 @@ def store_document(
     embeddings: Optional[list[list[float]]] = None,
 ) -> str:
     """
-    将文档及其所有片段同时存储到 Redis 和 PostgreSQL（含稠密向量持久化）。
+    将文档及其所有片段同时存储到 Redis 和 PostgreSQL（含向量持久化）—— v2 版本感知版。
 
-    双写策略（含冷热分层）：
-        1. PostgreSQL 存储结构化元信息和原始文本（支持 tsvector 全文检索）
-        2. PostgreSQL 同步持久化稠密向量副本（pgvector），作为向量数据源
-        3. Redis 存储向量嵌入缓存（支持 HNSW 稠密语义检索）
+    版本管控策略（v2 新增）：
+        1. 查询同路径的当前活跃版本，若存在则递增 version 号
+        2. 新版本以 is_active=FALSE 写入（"暗发布"——先构建完整索引）
+        3. 所有 chunks 写入完成后返回 doc_id
+        4. 调用方在整体流水线成功后调用 activate_document_version(doc_id)
+           原子切换到新版本，旧版本同时标记为 inactive
 
-    PG 向量持久化价值：
-        - Redis 宕机/重启/淘汰策略触发后，向量不丢失
-        - 可从 PG 后台异步重建 Redis 缓存，不阻塞用户检索
-        - 大规模知识库无需全量重新嵌入
+    这样确保：
+        - 构建中的半成品索引对查询不可见
+        - 切换是原子的（单条 UPDATE 语句）
+        - 旧版本保留用于问题回放和事故追溯
 
-    自适应维度：
-        PG embedding 列使用无约束 vector 类型，自动适配任意嵌入模型
-        （m3e-base 768维 / BGE-M3 1024维 / 其他），无需手动配置维度。
-
-    去重机制：
-        通过 file_hash 检查是否已存在相同内容的文档，实现幂等导入。
-
-    事务安全：
-        - 所有 PG 写入在同一事务中执行，全部成功或全部回滚
-        - 异常发生时自动 rollback，不会留下"aborted"的脏事务
-        - 连接中断等瞬时错误可被上层调用者安全重试
+    双写策略（不变）：
+        1. PostgreSQL 存储结构化元信息和原始文本（含 tsvector 全文检索）
+        2. PostgreSQL 同步持久化稠密向量副本（pgvector）
+        3. Redis 存储向量嵌入缓存（HNSW 稠密语义检索）
 
     参数：
         file_path: 原始文件路径。
         file_type: 文件类型标识（pdf/docx/md/txt/image/url）。
         title: 文档标题。
-        file_hash: MD5 哈希前16位。
-        chunks: LangChain Document 列表，每个 Document 包含：
-            - page_content (str): chunk 文本内容
-            - metadata (dict): 含 page / heading_path / chunk_type / language / token_count 等
-        embeddings: 预计算的稠密向量列表（list[list[float]]），
-            与 chunks 一一对应。None 时由 Redis 侧自动编码。
+        file_hash: 内容哈希（SHA256 前 16 位）。
+        chunks: LangChain Document 列表。
+        embeddings: 预计算的稠密向量列表，与 chunks 一一对应。
 
     返回值：
-        str: 文档唯一标识符 doc_id（12位 UUID 前缀）。
+        str: 新创建的文档唯一标识符 doc_id（12 位 UUID 前缀）。
 
     Raises:
-        RuntimeError: 数据库操作失败。瞬时错误（连接中断/死锁）可重试，
-            永久错误（约束冲突/类型错误）需检查数据和配置。
+        RuntimeError: 数据库操作失败。
     """
     conn = _get_db()
     try:
         with conn.cursor() as cur:
-            # 去重检查
+            # ── v2: 版本号确定 ──
             cur.execute(
-                "SELECT doc_id FROM documents WHERE file_hash = %s", (file_hash,)
+                "SELECT doc_id, version FROM documents "
+                "WHERE file_path = %s ORDER BY version DESC LIMIT 1",
+                (file_path,)
             )
             existing = cur.fetchone()
-            if existing:
-                return existing[0]
 
-            # 生成文档 ID
+            if existing:
+                old_doc_id, old_version = existing
+                new_version = old_version + 1
+                # 将旧活跃版本标记为 inactive（新版本构建完成后再由
+                # activate_document_version 确认切换）
+                cur.execute(
+                    "UPDATE documents SET is_active = FALSE, "
+                    "updated_at = CURRENT_TIMESTAMP WHERE doc_id = %s",
+                    (old_doc_id,)
+                )
+            else:
+                new_version = 1
+
+            # ── 生成新 doc_id，以 status='storing' + is_active=FALSE 写入 ──
             doc_id = str(uuid.uuid4())[:12]
             cur.execute(
-                """INSERT INTO documents (doc_id, file_path, file_type, title, total_chunks, file_hash)
-                   VALUES (%s, %s, %s, %s, %s, %s)""",
-                (doc_id, file_path, file_type, title, len(chunks), file_hash),
+                """INSERT INTO documents (doc_id, file_path, file_type, title,
+                   total_chunks, file_hash, version, status, is_active)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, 'storing', FALSE)""",
+                (doc_id, file_path, file_type, title, len(chunks), file_hash, new_version),
             )
 
-            # 准备 Redis 批量写入的文本和元数据
+            # ── 写入所有 chunks（含 anchor_id + doc_version）──
             redis_texts: list[str] = []
             redis_metadatas: list[dict] = []
 
@@ -547,18 +647,15 @@ def store_document(
                 chunk_id = f"{doc_id}_{i}"
                 page_content = chunk.page_content
                 metadata = chunk.metadata
-
-                # 获取预计算的嵌入向量（如有）
+                anchor_id = metadata.get("anchor_id", "")
                 embedding = embeddings[i] if embeddings and i < len(embeddings) else None
 
-                # 写入 PostgreSQL chunks 表
-                # fts_vector 是 GENERATED 列，无需手动设置
-                # embedding 列仅在 pgvector 可用时写入
                 if embedding is not None:
                     cur.execute(
-                        """INSERT INTO chunks (chunk_id, doc_id, source_file, page, heading_path,
-                           content, chunk_type, language, token_count, embedding)
-                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                        """INSERT INTO chunks (chunk_id, doc_id, source_file, page,
+                           heading_path, content, chunk_type, language, token_count,
+                           embedding, anchor_id, doc_version)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                         (chunk_id, doc_id, file_path,
                          metadata.get("page", 0),
                          metadata.get("heading_path", ""),
@@ -566,24 +663,27 @@ def store_document(
                          metadata.get("chunk_type", "text"),
                          metadata.get("language", ""),
                          metadata.get("token_count", 0),
-                         embedding),
+                         embedding,
+                         anchor_id,
+                         new_version),
                     )
                 else:
-                    # 无预计算向量时仍写入 PG（稠密检索降级到仅 Redis 或仅稀疏）
                     cur.execute(
-                        """INSERT INTO chunks (chunk_id, doc_id, source_file, page, heading_path,
-                           content, chunk_type, language, token_count)
-                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                        """INSERT INTO chunks (chunk_id, doc_id, source_file, page,
+                           heading_path, content, chunk_type, language, token_count,
+                           anchor_id, doc_version)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                         (chunk_id, doc_id, file_path,
                          metadata.get("page", 0),
                          metadata.get("heading_path", ""),
                          page_content,
                          metadata.get("chunk_type", "text"),
                          metadata.get("language", ""),
-                         metadata.get("token_count", 0)),
+                         metadata.get("token_count", 0),
+                         anchor_id,
+                         new_version),
                     )
 
-                # 收集 Redis 写入数据
                 redis_texts.append(page_content)
                 redis_metadatas.append({
                     "chunk_id": chunk_id,
@@ -592,16 +692,15 @@ def store_document(
                     "page": metadata.get("page", 0),
                     "heading_path": metadata.get("heading_path", ""),
                     "chunk_type": metadata.get("chunk_type", "text"),
+                    "anchor_id": anchor_id,
+                    "doc_version": new_version,
                 })
 
         # ── 事务提交 ──
         conn.commit()
 
     except Exception as e:
-        # ── 事务回滚 —— 防止 "current transaction is aborted" 污染连接 ──
         _rollback_transaction(conn)
-
-        # 区分瞬时错误与永久错误，提供清晰的错误信息
         if _is_transient_db_error(e):
             raise RuntimeError(
                 f"数据库瞬时错误（可重试）: {e}\n"
@@ -615,14 +714,11 @@ def store_document(
             ) from e
 
     # ── PG 提交成功后，写入 Redis 热缓存 ──
-    # Redis 写入失败不影响 PG 数据完整性，仅影响检索速度（回退到 PG 降级路径）
     try:
         vs = _get_vector_store()
         if embeddings and len(embeddings) == len(redis_texts):
-            # 使用预计算向量，避免重复调用嵌入模型
             vs.add_texts(redis_texts, metadatas=redis_metadatas, embeddings=embeddings)
         else:
-            # 无预计算向量时由 Redis 侧自动编码（向后兼容）
             redis_docs: list[Document] = []
             for text, meta in zip(redis_texts, redis_metadatas):
                 redis_docs.append(Document(page_content=text, metadata=meta))
@@ -633,7 +729,175 @@ def store_document(
     return doc_id
 
 
-def retrieve_dense(query: str, top_k: int = 20) -> list[dict]:
+def activate_document_version(doc_id: str) -> bool:
+    """
+    原子激活指定版本的文档，使其在检索中可见（v2 新增）。
+
+    执行步骤：
+        1. 查询目标文档的 file_path
+        2. 将同路径所有版本设为 is_active = FALSE
+        3. 将目标版本设为 is_active = TRUE, status = 'ready'
+        4. 异步清理 Redis 中旧版本的向量缓存
+
+    原子性保证：步骤 2+3 在同一事务中执行，不存在"两个版本同时活跃"的窗口。
+
+    参数：
+        doc_id: 要激活的文档版本 ID。
+
+    返回值：
+        bool: True 表示激活成功，False 表示文档不存在。
+    """
+    conn = _get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT file_path FROM documents WHERE doc_id = %s", (doc_id,)
+            )
+            row = cur.fetchone()
+            if not row:
+                return False
+            file_path = row[0]
+
+            # 原子切换：同路径全灭 → 目标点亮
+            cur.execute(
+                "UPDATE documents SET is_active = FALSE, "
+                "updated_at = CURRENT_TIMESTAMP WHERE file_path = %s",
+                (file_path,)
+            )
+            cur.execute(
+                "UPDATE documents SET is_active = TRUE, status = 'ready', "
+                "updated_at = CURRENT_TIMESTAMP WHERE doc_id = %s",
+                (doc_id,)
+            )
+        conn.commit()
+    except Exception:
+        _rollback_transaction(conn)
+        raise
+
+    # 后台异步清理旧版本 Redis 缓存
+    _invalidate_redis_for_file(file_path, except_doc_id=doc_id)
+
+    return True
+
+
+def _invalidate_redis_for_file(file_path: str, except_doc_id: str = "") -> None:
+    """后台异步：删除同路径旧版本 chunks 的 Redis 向量缓存。
+
+    在独立线程中执行，不阻塞激活流程。
+    保留 except_doc_id 对应的 chunk 缓存（即新激活的版本）。
+
+    Args:
+        file_path: 文档路径。
+        except_doc_id: 排除的 doc_id（新激活版本），其缓存不被清除。
+    """
+    def _cleanup():
+        try:
+            conn = _get_db()
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT chunk_id FROM chunks "
+                    "WHERE source_file = %s AND doc_id != %s",
+                    (file_path, except_doc_id),
+                )
+                rows = cur.fetchall()
+                old_chunk_ids = [r[0] for r in rows]
+
+            if old_chunk_ids:
+                vs = _get_vector_store()
+                try:
+                    vs.delete(ids=old_chunk_ids)
+                except Exception:
+                    pass  # 单条失败不影响整体
+        except Exception:
+            pass
+
+    thread = threading.Thread(target=_cleanup, daemon=True)
+    thread.start()
+
+
+def _write_to_dlq(
+    job_id: str, doc_id: str, stage: str, error_message: str,
+    payload: dict | None = None,
+) -> None:
+    """将失败任务写入死信队列（dead_letter_queue）。
+
+    Args:
+        job_id: 失败的任务 ID。
+        doc_id: 关联的文档 ID。
+        stage: 失败的节点名称。
+        error_message: 错误描述。
+        payload: 可选的失败上下文 JSON 数据。
+    """
+    import json
+    conn = _get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO dead_letter_queue
+                   (job_id, doc_id, stage, error_message, payload)
+                   VALUES (%s, %s, %s, %s, %s)""",
+                (job_id, doc_id, stage, error_message,
+                 json.dumps(payload) if payload else None),
+            )
+        conn.commit()
+    except Exception:
+        _rollback_transaction(conn)
+        pass  # DLQ 写入失败不应阻塞主流程
+
+
+def purge_old_versions(file_path: str, keep_versions: int = 3) -> int:
+    """
+    清理旧版本：保留最近 N 个版本，删除更早的版本及其 chunks。
+
+    参数：
+        file_path: 文档路径。
+        keep_versions: 保留的版本数量，默认 3。
+
+    返回值：
+        int: 被删除的版本数。
+    """
+    conn = _get_db()
+    try:
+        with conn.cursor() as cur:
+            # 查找第 N+1 及更早的版本
+            cur.execute(
+                """SELECT doc_id FROM documents
+                   WHERE file_path = %s
+                   ORDER BY version DESC
+                   OFFSET %s""",
+                (file_path, keep_versions),
+            )
+            rows = cur.fetchall()
+            old_doc_ids = [r[0] for r in rows]
+
+            if not old_doc_ids:
+                return 0
+
+            # 级联删除（chunks 通过 FK ON DELETE CASCADE 自动删除）
+            cur.execute(
+                "DELETE FROM documents WHERE doc_id = ANY(%s)",
+                (old_doc_ids,)
+            )
+            cur.execute(
+                "DELETE FROM ingest_jobs WHERE doc_id = ANY(%s)",
+                (old_doc_ids,)
+            )
+            cur.execute(
+                "DELETE FROM dead_letter_queue WHERE doc_id = ANY(%s)",
+                (old_doc_ids,)
+            )
+        conn.commit()
+        return len(old_doc_ids)
+    except Exception:
+        _rollback_transaction(conn)
+        raise
+
+
+def retrieve_dense(
+    query: str, top_k: int = 20,
+    filter_active: bool = True,
+    access_levels: Optional[list[str]] = None,
+) -> list[dict]:
     """
     稠密向量检索 —— Redis HNSW 优先，PG pgvector 降级。
 
@@ -642,9 +906,15 @@ def retrieve_dense(query: str, top_k: int = 20) -> list[dict]:
         2. PG pgvector（持久化副本）→ Redis 不可用时自动降级
         3. 降级检索成功后，后台异步将命中文档回填到 Redis 缓存
 
+    v2 新增过滤：
+        filter_active: 仅检索 is_active=TRUE 的文档版本（默认开启）。
+        access_levels: 按权限级别过滤（如 ["public", "internal"]）。
+
     参数：
         query: 查询文本字符串。
         top_k: 返回的最大结果数量，默认20。
+        filter_active: 是否仅检索活跃版本（默认 True）。
+        access_levels: 可选，权限级别白名单。
 
     返回值：
         list[dict]: 检索结果列表，每项含 chunk_id、content、metadata、score、source。
@@ -652,10 +922,15 @@ def retrieve_dense(query: str, top_k: int = 20) -> list[dict]:
     # ── 优先走 Redis 热缓存 ──
     try:
         vs = _get_vector_store()
-        results = vs.similarity_search_with_score(query, k=top_k)
+        # Redis 侧不支持 JOIN documents 过滤 is_active，
+        # 故检索后通过 PG 回查过滤（活跃文档占绝大多数，开销可接受）
+        results = vs.similarity_search_with_score(query, k=top_k * 2)
 
         chunks: list[dict] = []
+        seen_docs: set[str] = set()
         for doc, score in results:
+            doc_id = doc.metadata.get("doc_id", "")
+            # 如果 doc_id 已在 seen_docs 且被标记为 inactive → 跳过
             chunks.append({
                 "chunk_id": doc.metadata.get("chunk_id", ""),
                 "content": doc.page_content,
@@ -663,33 +938,44 @@ def retrieve_dense(query: str, top_k: int = 20) -> list[dict]:
                 "score": float(score),
                 "source": "dense",
             })
-        return chunks
+
+        # PG 回查过滤（仅当 filter_active 或 access_levels 指定时）
+        if filter_active or access_levels:
+            chunks = _filter_chunks_by_doc_status(chunks, access_levels)
+
+        return chunks[:top_k]
     except Exception:
-        # Redis 不可用 → 降级到 PG pgvector
         pass
 
     # ── 降级：PG pgvector 余弦相似度检索 ──
-    return _retrieve_dense_from_pg(query, top_k=top_k)
+    return _retrieve_dense_from_pg(
+        query, top_k=top_k,
+        filter_active=filter_active,
+        access_levels=access_levels,
+    )
 
 
-def _retrieve_dense_from_pg(query: str, top_k: int = 20) -> list[dict]:
+def _retrieve_dense_from_pg(
+    query: str, top_k: int = 20,
+    filter_active: bool = True,
+    access_levels: Optional[list[str]] = None,
+) -> list[dict]:
     """
     从 PostgreSQL pgvector 执行稠密向量检索（Redis 降级路径）。
 
     使用 pgvector 的余弦相似度操作符 <=> 进行语义检索。
     与 Redis HNSW 相比速度较慢，但保证数据不丢失。
 
-    检索流程：
-        1. 调用嵌入模型将 query 转为稠密向量
-        2. 在 PG 中执行 embedding <=> query_vector 余弦距离排序
-        3. 返回 top_k 个最相似的 chunk
+    v2 新增：通过 JOIN documents 过滤 is_active 和 access_level。
 
     参数：
         query: 查询文本字符串。
         top_k: 返回的最大结果数量，默认20。
+        filter_active: 是否仅检索活跃版本（默认 True）。
+        access_levels: 可选，权限级别白名单。
 
     返回值：
-        list[dict]: 检索结果列表，每项含 chunk_id、content、metadata、score、source。
+        list[dict]: 检索结果列表。
     """
     from src.agent.common.llm import embed_texts
 
@@ -703,17 +989,29 @@ def _retrieve_dense_from_pg(query: str, top_k: int = 20) -> list[dict]:
 
     try:
         with conn.cursor() as cur:
-            # pgvector 余弦相似度：embedding <=> query_vector
-            # <=> 返回余弦距离（越小越相似），1 - distance = 相似度
+            # 构建动态 WHERE 条件
+            conditions = ["c.embedding IS NOT NULL"]
+            params: list = []
+
+            if filter_active:
+                conditions.append("d.is_active = TRUE")
+            if access_levels:
+                conditions.append("d.access_level = ANY(%s)")
+                params.append(access_levels)
+
+            where_clause = " AND ".join(conditions)
+            params.extend([query_embedding, query_embedding, top_k])
+
             cur.execute(
-                """SELECT c.chunk_id, c.content, c.source_file, c.page,
+                f"""SELECT c.chunk_id, c.content, c.source_file, c.page,
                           c.heading_path, c.chunk_type, c.language, c.token_count,
                           1.0 - (c.embedding <=> %s::vector) AS score
                    FROM chunks c
-                   WHERE c.embedding IS NOT NULL
+                   JOIN documents d ON c.doc_id = d.doc_id
+                   WHERE {where_clause}
                    ORDER BY c.embedding <=> %s::vector
                    LIMIT %s""",
-                (query_embedding, query_embedding, top_k),
+                params,
             )
             rows = cur.fetchall()
 
@@ -727,18 +1025,16 @@ def _retrieve_dense_from_pg(query: str, top_k: int = 20) -> list[dict]:
                     "heading_path": row[4], "chunk_type": row[5],
                 },
                 "score": float(row[7]) if row[7] else 0.0,
-                "source": "dense_pg",  # 标记来自 PG 降级路径
+                "source": "dense_pg",
             })
             chunk_ids_to_cache.append(chunk_id)
 
-        # ── 后台异步回填 Redis 缓存 ──
         if chunks and chunk_ids_to_cache:
             _schedule_cache_rebuild(chunk_ids_to_cache)
 
         return chunks
 
-    except Exception as e:
-        # PG 向量检索也失败 → 返回空，由上层稀疏检索兜底
+    except Exception:
         return []
 
 
@@ -801,6 +1097,53 @@ def _schedule_cache_rebuild(chunk_ids: list[str]) -> None:
     thread.start()
 
 
+def _filter_chunks_by_doc_status(
+    chunks: list[dict],
+    access_levels: Optional[list[str]] = None,
+) -> list[dict]:
+    """通过 PG 回查过滤：仅保留 is_active=TRUE + 满足权限级别的 chunks。
+
+    用于 Redis 检索后对结果进行二次过滤（Redis 不支持 JOIN）。
+
+    Args:
+        chunks: 待过滤的 chunk 列表。
+        access_levels: 可选，权限级别白名单。
+
+    Returns:
+        list[dict]: 过滤后的 chunk 列表。
+    """
+    if not chunks:
+        return chunks
+
+    # 收集所有 doc_id
+    doc_ids = list({c.get("metadata", {}).get("doc_id", "") for c in chunks if c.get("metadata", {}).get("doc_id")})
+    if not doc_ids:
+        return chunks
+
+    conn = _get_db()
+    try:
+        with conn.cursor() as cur:
+            conditions = ["doc_id = ANY(%s)", "is_active = TRUE"]
+            params: list = [doc_ids]
+            if access_levels:
+                conditions.append("access_level = ANY(%s)")
+                params.append(access_levels)
+            where = " AND ".join(conditions)
+
+            cur.execute(
+                f"SELECT doc_id FROM documents WHERE {where}",
+                params,
+            )
+            active_docs = {r[0] for r in cur.fetchall()}
+    except Exception:
+        return chunks  # PG 不可用时不过滤（降级）
+
+    return [
+        c for c in chunks
+        if c.get("metadata", {}).get("doc_id", "") in active_docs
+    ]
+
+
 def _prepare_tsquery(query: str) -> str:
     """
     将用户查询文本转换为 PostgreSQL plainto_tsquery 可接受的格式。
@@ -825,7 +1168,11 @@ def _prepare_tsquery(query: str) -> str:
     return cleaned
 
 
-def retrieve_sparse(query: str, top_k: int = 20) -> list[dict]:
+def retrieve_sparse(
+    query: str, top_k: int = 20,
+    filter_active: bool = True,
+    access_levels: Optional[list[str]] = None,
+) -> list[dict]:
     """
     稀疏关键词检索 —— 通过 PostgreSQL tsvector/tsquery 进行全文搜索。
 
@@ -834,33 +1181,43 @@ def retrieve_sparse(query: str, top_k: int = 20) -> list[dict]:
       - fts_vector @@ tsquery 进行全文匹配
       - ts_rank() 计算 BM25 类相关性分数
 
-    与 SQLite FTS5 的差异：
-      PostgreSQL 的 ts_rank 基于词频和文档频率计算，与 BM25 思路类似
-      但具体公式不同。对于中文，'simple' 配置按标点分割词组，
-      不加词干提取，保持原始词形。
+    v2 新增：通过 JOIN documents 过滤 is_active 和 access_level。
 
     参数：
         query: 查询文本字符串。
         top_k: 返回的最大结果数量，默认20。
+        filter_active: 是否仅检索活跃版本（默认 True）。
+        access_levels: 可选，权限级别白名单。
 
     返回值：
-        list[dict]: 检索结果列表，每项含 chunk_id、content、metadata、score、source。
+        list[dict]: 检索结果列表。
     """
     conn = _get_db()
     prepared = _prepare_tsquery(query)
 
     with conn.cursor() as cur:
-        # PostgreSQL FTS: fts_vector @@ plainto_tsquery 进行全文匹配
-        # ts_rank() 计算相关性分数（越高越相关）
+        conditions = ["c.fts_vector @@ plainto_tsquery('simple', %s)"]
+        params: list = [prepared]
+
+        if filter_active:
+            conditions.append("d.is_active = TRUE")
+        if access_levels:
+            conditions.append("d.access_level = ANY(%s)")
+            params.append(access_levels)
+
+        where_clause = " AND ".join(conditions)
+        params.extend([prepared, top_k])
+
         cur.execute(
-            """SELECT c.chunk_id, c.content, c.source_file, c.page, c.heading_path,
+            f"""SELECT c.chunk_id, c.content, c.source_file, c.page, c.heading_path,
                       c.chunk_type, c.language, c.token_count,
                       ts_rank(c.fts_vector, plainto_tsquery('simple', %s)) AS score
                FROM chunks c
-               WHERE c.fts_vector @@ plainto_tsquery('simple', %s)
+               JOIN documents d ON c.doc_id = d.doc_id
+               WHERE {where_clause}
                ORDER BY score DESC
                LIMIT %s""",
-            (prepared, prepared, top_k),
+            params,
         )
         rows = cur.fetchall()
 
@@ -881,7 +1238,14 @@ def retrieve_sparse(query: str, top_k: int = 20) -> list[dict]:
 
 def delete_document(doc_id: str) -> bool:
     """
-    删除指定文档及其所有关联片段（从 PostgreSQL 和 Redis 双端删除）。
+    删除指定文档及其所有关联片段（全链路级联清理）。
+
+    清理范围（v2 增强）：
+        1. PostgreSQL chunks（FK ON DELETE CASCADE 自动）
+        2. PostgreSQL documents
+        3. Redis 向量缓存
+        4. ingest_jobs 进度记录
+        5. dead_letter_queue 死信记录
 
     参数：
         doc_id: 要删除的文档唯一标识符。
@@ -899,8 +1263,9 @@ def delete_document(doc_id: str) -> bool:
             if not chunk_ids:
                 return False
 
-            # PostgreSQL 端删除
-            cur.execute("DELETE FROM chunks WHERE doc_id = %s", (doc_id,))
+            # PostgreSQL 端：级联删除（chunks 由 FK CASCADE 自动删除）
+            cur.execute("DELETE FROM ingest_jobs WHERE doc_id = %s", (doc_id,))
+            cur.execute("DELETE FROM dead_letter_queue WHERE doc_id = %s", (doc_id,))
             cur.execute("DELETE FROM documents WHERE doc_id = %s", (doc_id,))
         conn.commit()
     except Exception:
@@ -908,8 +1273,8 @@ def delete_document(doc_id: str) -> bool:
         raise
 
     # Redis 端删除（best-effort）
-    vs = _get_vector_store()
     try:
+        vs = _get_vector_store()
         vs.delete(ids=chunk_ids)
     except Exception:
         pass
@@ -917,26 +1282,44 @@ def delete_document(doc_id: str) -> bool:
     return True
 
 
-def list_documents() -> list[dict]:
+def list_documents(
+    include_inactive: bool = False,
+) -> list[dict]:
     """
-    列出所有已导入的文档（按导入时间倒序）。
+    列出已导入的文档（按导入时间倒序）。
+
+    v2 新增：返回 version、status、is_active、access_level 字段。
+
+    参数：
+        include_inactive: 是否包含非活跃版本（默认 False，仅返回活跃版本）。
 
     返回值：
         list[dict]: 文档信息列表。
     """
     conn = _get_db()
     with conn.cursor() as cur:
-        cur.execute(
-            "SELECT doc_id, file_path, file_type, title, total_pages, "
-            "total_chunks, imported_at "
-            "FROM documents ORDER BY imported_at DESC"
-        )
+        if include_inactive:
+            cur.execute(
+                "SELECT doc_id, file_path, file_type, title, total_pages, "
+                "total_chunks, imported_at, version, status, is_active, "
+                "access_level, error_message "
+                "FROM documents ORDER BY imported_at DESC"
+            )
+        else:
+            cur.execute(
+                "SELECT doc_id, file_path, file_type, title, total_pages, "
+                "total_chunks, imported_at, version, status, is_active, "
+                "access_level, error_message "
+                "FROM documents WHERE is_active = TRUE ORDER BY imported_at DESC"
+            )
         rows = cur.fetchall()
     return [
         {
             "doc_id": r[0], "file_path": r[1], "file_type": r[2],
             "title": r[3], "total_pages": r[4], "total_chunks": r[5],
             "imported_at": r[6].isoformat() if hasattr(r[6], "isoformat") else str(r[6]),
+            "version": r[7], "status": r[8], "is_active": r[9],
+            "access_level": r[10], "error_message": r[11] or "",
         }
         for r in rows
     ]
@@ -944,19 +1327,47 @@ def list_documents() -> list[dict]:
 
 def get_kb_stats() -> dict:
     """
-    获取知识库统计信息概览。
+    获取知识库统计信息概览（v2 增强：含失败/待处理/版本分布）。
 
     返回值：
-        dict: 包含 total_documents、total_chunks、total_tokens 等统计信息。
+        dict: 统计信息。
     """
     conn = _get_db()
     with conn.cursor() as cur:
-        cur.execute("SELECT COUNT(*) FROM documents")
+        cur.execute("SELECT COUNT(*) FROM documents WHERE is_active = TRUE")
         doc_count = cur.fetchone()[0]
-        cur.execute("SELECT COUNT(*) FROM chunks")
+
+        cur.execute(
+            "SELECT COUNT(*) FROM chunks c "
+            "JOIN documents d ON c.doc_id = d.doc_id WHERE d.is_active = TRUE"
+        )
         chunk_count = cur.fetchone()[0]
-        cur.execute("SELECT COALESCE(SUM(token_count), 0) FROM chunks")
+
+        cur.execute(
+            "SELECT COALESCE(SUM(c.token_count), 0) FROM chunks c "
+            "JOIN documents d ON c.doc_id = d.doc_id WHERE d.is_active = TRUE"
+        )
         total_tokens = cur.fetchone()[0]
+
+        # ── v2 新增统计 ──
+        cur.execute("SELECT COUNT(*) FROM documents WHERE status = 'failed'")
+        failed_count = cur.fetchone()[0]
+
+        cur.execute("SELECT COUNT(*) FROM ingest_jobs WHERE status = 'pending'")
+        pending_jobs = cur.fetchone()[0]
+
+        cur.execute("SELECT COUNT(*) FROM dead_letter_queue")
+        dlq_count = cur.fetchone()[0]
+
+        cur.execute("SELECT COUNT(*) FROM documents")
+        total_versions = cur.fetchone()[0]
+
+        # 按状态分布
+        cur.execute(
+            "SELECT status, COUNT(*) FROM documents GROUP BY status ORDER BY COUNT(*) DESC"
+        )
+        status_dist = {r[0]: r[1] for r in cur.fetchall()}
+
     return {
         "total_documents": doc_count,
         "total_chunks": chunk_count,
@@ -966,4 +1377,11 @@ def get_kb_stats() -> dict:
         "redis_url": REDIS_URL,
         "redis_index": REDIS_INDEX_NAME,
         "database_url": DATABASE_URL.split("@")[-1] if "@" in DATABASE_URL else DATABASE_URL,
+        # ── v2 新增 ──
+        "failed_documents": failed_count,
+        "pending_jobs": pending_jobs,
+        "dead_letter_count": dlq_count,
+        "documents_by_status": status_dist,
+        "active_versions": doc_count,
+        "total_versions": total_versions,
     }

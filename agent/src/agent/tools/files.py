@@ -16,8 +16,10 @@ import shutil
 import glob as globmod
 from pathlib import Path
 
+from typing import Optional
 from pydantic import BaseModel, Field
 from langchain_core.tools import tool
+from langgraph.config import get_stream_writer
 
 # 辅助函数：将路径展开并标准化为绝对路径，不使用 Path.resolve()。
 # Path.resolve() 内部会调用 os.getcwd()，在 ASGI 事件循环中触发
@@ -60,8 +62,8 @@ class ListDirectoryInput(BaseModel):
 class SearchFilesInput(BaseModel):
     """search_files 工具的参数模型。"""
     directory: str = Field(description="搜索根目录的绝对路径")
-    pattern: str = Field(default=None, description="glob 文件名模式，如 *.txt、**/*.md")
-    content: str = Field(default=None, description="文件内容关键词，大小写不敏感搜索")
+    pattern: Optional[str] = Field(default=None, description="glob 文件名模式，如 *.txt、**/*.md")
+    content: Optional[str] = Field(default=None, description="文件内容关键词，大小写不敏感搜索")
 
 
 class MoveFileInput(BaseModel):
@@ -102,17 +104,27 @@ async def read_file(path: str) -> str:
         ValueError: 文件超过 50MB 大小限制
     """
     p = _resolve_path(path)
-    # 路径检查（轻量操作，无需 to_thread）
-    if not p.exists():
-        raise FileNotFoundError(f"文件不存在: {p}")
-    if not p.is_file():
-        raise ValueError(f"路径不是文件: {p}")
-    if p.stat().st_size > MAX_READ_SIZE:
-        raise ValueError(f"文件太大 (>{MAX_READ_SIZE // 1024**2}MB): {p.stat().st_size // 1024**2}MB")
-    # 文件读取是阻塞 I/O → 卸载到线程池
-    return await asyncio.to_thread(
-        p.read_text, encoding="utf-8", errors="replace",
-    )
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "read_file", "stage": "reading", "path": str(p)})
+    except Exception:
+        pass
+    # 路径检查（阻塞 I/O → 卸载到线程池）
+    def _check() -> str:
+        if not p.exists():
+            raise FileNotFoundError(f"文件不存在: {p}")
+        if not p.is_file():
+            raise ValueError(f"路径不是文件: {p}")
+        if p.stat().st_size > MAX_READ_SIZE:
+            raise ValueError(f"文件太大 (>{MAX_READ_SIZE // 1024**2}MB): {p.stat().st_size // 1024**2}MB")
+        return p.read_text(encoding="utf-8", errors="replace")
+    result = await asyncio.to_thread(_check)
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "read_file", "stage": "done", "size": len(result)})
+    except Exception:
+        pass
+    return result
 
 
 @tool(args_schema=WriteFileInput)
@@ -150,18 +162,28 @@ async def write_file(path: str, content: str) -> str:
         )
 
     p = _resolve_path(path)
-    # 安全检查：如果路径指向已存在的目录，拒绝写入
-    if p.exists() and p.is_dir():
-        raise ValueError(f"目标路径是目录而非文件，无法写入: {p}")
-    # 记录是新建还是覆盖
-    is_new = not p.exists()
-    # 自动创建父目录
-    p.parent.mkdir(parents=True, exist_ok=True)
-    # 文件写入是阻塞 I/O → 卸载到线程池
-    await asyncio.to_thread(p.write_text, content, encoding="utf-8")
-    if is_new:
-        return f"✅ 已创建新文件: {p}"
-    return f"✅ 已覆盖写入: {p}"
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "write_file", "stage": "writing", "path": str(p)})
+    except Exception:
+        pass
+    # 文件写入（阻塞 I/O → 卸载到线程池）
+    def _write() -> str:
+        if p.exists() and p.is_dir():
+            raise ValueError(f"目标路径是目录而非文件，无法写入: {p}")
+        is_new = not p.exists()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        if is_new:
+            return f"✅ 已创建新文件: {p}"
+        return f"✅ 已覆盖写入: {p}"
+    result = await asyncio.to_thread(_write)
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "write_file", "stage": "done"})
+    except Exception:
+        pass
+    return result
 
 
 @tool(args_schema=CreateDirectoryInput)
@@ -183,18 +205,21 @@ async def create_directory(path: str) -> str:
         str: 操作确认信息
     """
     p = _resolve_path(path)
-    if p.exists():
-        if p.is_dir():
-            return f"📁 目录已存在: {p}"
-        else:
-            raise ValueError(f"路径已存在且不是目录: {p}")
-    # mkdir 是阻塞 I/O → 卸载到线程池
-    await asyncio.to_thread(p.mkdir, parents=True, exist_ok=True)
-    return f"✅ 已创建目录: {p}"
+
+    def _create() -> str:
+        if p.exists():
+            if p.is_dir():
+                return f"📁 目录已存在: {p}"
+            else:
+                raise ValueError(f"路径已存在且不是目录: {p}")
+        p.mkdir(parents=True, exist_ok=True)
+        return f"✅ 已创建目录: {p}"
+
+    return await asyncio.to_thread(_create)
 
 
 @tool(args_schema=ListDirectoryInput)
-async def list_directory(path: str, recursive: bool = False) -> list:
+async def list_directory(path: str, recursive: bool = False) -> str:
     """列出目录内容。
 
     Args:
@@ -202,38 +227,38 @@ async def list_directory(path: str, recursive: bool = False) -> list:
         recursive: 是否递归列出所有子目录内容
 
     Returns:
-        list[str]: 目录条目名称列表（非递归时为文件名，递归时为相对路径）
-            结果已按字母排序
-
-    Raises:
-        NotADirectoryError: 路径不存在或不是目录
+        str: 目录内容清单（每行一个条目，含类型标记 📁/📄）
     """
     p = _resolve_path(path)
-    if not p.exists() or not p.is_dir():
-        raise NotADirectoryError(f"目录不存在: {p}")
-    # 阻塞 I/O → 卸载到线程池
-    if recursive:
-        # 递归模式：返回所有条目的相对路径
-        return await asyncio.to_thread(
-            lambda: [str(x.relative_to(p)) for x in sorted(p.rglob("*"))]
-        )
-    # 非递归模式：仅返回直接子项的名称
-    return await asyncio.to_thread(
-        lambda: sorted([x.name for x in p.iterdir()])
-    )
+
+    def _list() -> str:
+        if not p.exists() or not p.is_dir():
+            raise NotADirectoryError(f"目录不存在: {p}")
+        lines = [f"📁 {p}/"]
+        if recursive:
+            for x in sorted(p.rglob("*")):
+                prefix = "📁" if x.is_dir() else "📄"
+                lines.append(f"  {prefix} {x.relative_to(p)}")
+        else:
+            for x in sorted(p.iterdir()):
+                prefix = "📁" if x.is_dir() else "📄"
+                lines.append(f"  {prefix} {x.name}")
+        lines.append(f"\n共 {len(lines) - 1} 个条目")
+        return "\n".join(lines)
+
+    return await asyncio.to_thread(_list)
 
 
 @tool(args_schema=SearchFilesInput)
-async def search_files(directory: str, pattern: str = None, content: str = None) -> list:
-    """搜索文件（按 glob 模式匹配文件名，或按关键词搜索内容，非阻塞异步）。
+async def search_files(directory: str, pattern: Optional[str] = None,
+                       content: Optional[str] = None) -> str:
+    """搜索文件（按 glob 模式匹配文件名，或按关键词搜索内容）。
 
     支持两种搜索模式：
     - pattern 搜索：使用 glob 模式匹配文件名（如 "*.py", "**/*.md"）
     - content 搜索：在文件内容中搜索关键词（大小写不敏感）
     - 可同时使用两种模式（交集过滤）
-
-    内容搜索使用并发文件读取（最多 20 个并发 + 信号量控制），
-    避免顺序读取大量文件时长时间阻塞线程池。
+    最多返回 50 条结果。
 
     Args:
         directory: 搜索根目录
@@ -241,41 +266,82 @@ async def search_files(directory: str, pattern: str = None, content: str = None)
         content: 内容关键词（可选，大小写不敏感搜索）
 
     Returns:
-        list[str]: 匹配文件的绝对路径列表（已排序）
+        str: 匹配文件清单（每行一个路径），或 "未找到匹配文件"
     """
     p = _resolve_path(directory)
-    if pattern:
-        # glob 模式匹配
-        full_pattern = str(p / pattern)
-        files = [
-            str(_resolve_path(x))
-            for x in globmod.glob(full_pattern, recursive=True)
-        ]
-    else:
-        # 无 pattern 时递归获取所有文件
-        files = [str(x) for x in p.rglob("*") if x.is_file()]
+
+    # 阻塞 I/O — glob + 文件遍历 → 卸载到线程池
+    def _glob() -> list[str]:
+        if pattern:
+            full_pattern = str(p / pattern)
+            return [str(_resolve_path(x))
+                    for x in globmod.glob(full_pattern, recursive=True)]
+        return [str(x) for x in p.rglob("*") if x.is_file()]
+
+    files = await asyncio.to_thread(_glob)
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "search_files", "stage": "glob", "found": len(files)})
+    except Exception:
+        pass
+    if not files:
+        return f"📂 {directory}/ 下未找到匹配文件 (pattern={pattern or '*'}, content={content or '无'})"
+
     if content:
-        # 并发内容关键词过滤：每个文件读取卸载到线程池，信号量限制并发
         content_lower = content.lower()
-        semaphore = asyncio.Semaphore(20)  # 最多 20 个并发文件读取
+        semaphore = asyncio.Semaphore(20)
+
+        scanned = 0
+        matches = 0
 
         async def _match_file(file_path: str) -> str | None:
-            """在线程池中读取文件并检查关键词匹配。"""
+            nonlocal scanned, matches
             async with semaphore:
                 try:
                     text = await asyncio.to_thread(
-                        Path(file_path).read_text, encoding="utf-8", errors="replace",
-                    )
+                        Path(file_path).read_text, encoding="utf-8", errors="replace")
                 except (OSError, UnicodeDecodeError):
-                    return None  # 文件不可读时静默跳过
-            return file_path if content_lower in text.lower() else None
+                    scanned += 1
+                    if scanned % 5 == 0:
+                        try:
+                            writer = get_stream_writer()
+                            writer({"type": "tool_progress", "tool": "search_files", "stage": "scanning", "scanned": scanned, "total": len(files), "matches": matches})
+                        except Exception:
+                            pass
+                    return None
+            scanned += 1
+            matched = file_path if content_lower in text.lower() else None
+            if matched:
+                matches += 1
+            if scanned % 5 == 0:
+                try:
+                    writer = get_stream_writer()
+                    writer({"type": "tool_progress", "tool": "search_files", "stage": "scanning", "scanned": scanned, "total": len(files), "matches": matches})
+                except Exception:
+                    pass
+            return matched
 
-        # 并发执行所有文件的内容匹配
         results = await asyncio.gather(
-            *(_match_file(f) for f in files), return_exceptions=True,
-        )
+            *(_match_file(f) for f in files), return_exceptions=True)
         files = [r for r in results if r is not None and not isinstance(r, BaseException)]
-    return sorted(files)
+
+    if not files:
+        return f"📂 {directory}/ 下未找到含 '{content}' 的文件"
+
+    files = sorted(files)
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "search_files", "stage": "done", "found": len(files)})
+    except Exception:
+        pass
+    # 最多返回 50 条
+    truncated = files[:50]
+    lines = [f"📂 {directory}/ 搜索结果 ({len(truncated)} 个文件):"]
+    for f in truncated:
+        lines.append(f"  📄 {f}")
+    if len(files) > 50:
+        lines.append(f"  … 还有 {len(files) - 50} 个文件未列出")
+    return "\n".join(lines)
 
 
 @tool(args_schema=MoveFileInput)
@@ -297,15 +363,17 @@ async def move_file(source: str, destination: str) -> str:
     """
     src = _resolve_path(source)
     dst = _resolve_path(destination)
-    if not src.exists():
-        raise FileNotFoundError(f"源文件不存在: {src}")
-    if src.is_dir():
-        raise ValueError(f"源路径是目录而非文件，请用其他方式移动: {src}")
-    # 自动创建目标父目录
-    await asyncio.to_thread(dst.parent.mkdir, parents=True, exist_ok=True)
-    # 移动文件
-    await asyncio.to_thread(shutil.move, str(src), str(dst))
-    return f"✅ 已移动: {src} -> {dst}"
+
+    def _move() -> str:
+        if not src.exists():
+            raise FileNotFoundError(f"源文件不存在: {src}")
+        if src.is_dir():
+            raise ValueError(f"源路径是目录而非文件，请用其他方式移动: {src}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        return f"✅ 已移动: {src} -> {dst}"
+
+    return await asyncio.to_thread(_move)
 
 
 @tool(args_schema=DeleteFileInput)
@@ -325,12 +393,16 @@ async def delete_file(path: str) -> str:
         IsADirectoryError: 路径是目录而非文件（不支持删除目录）
     """
     p = _resolve_path(path)
-    if not p.exists():
-        raise FileNotFoundError(f"文件不存在: {p}")
-    if p.is_dir():
-        raise IsADirectoryError(
-            f"路径是目录而非文件，不支持删除: {p}。"
-            f"请使用 list_directory 查看目录内容后，逐个删除其中的文件。"
-        )
-    await asyncio.to_thread(os.remove, str(p))
-    return f"✅ 已删除: {p}"
+
+    def _delete() -> str:
+        if not p.exists():
+            raise FileNotFoundError(f"文件不存在: {p}")
+        if p.is_dir():
+            raise IsADirectoryError(
+                f"路径是目录而非文件，不支持删除: {p}。"
+                f"请使用 list_directory 查看目录内容后，逐个删除其中的文件。"
+            )
+        os.remove(str(p))
+        return f"✅ 已删除: {p}"
+
+    return await asyncio.to_thread(_delete)

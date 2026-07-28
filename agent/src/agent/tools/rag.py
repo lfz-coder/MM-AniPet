@@ -16,6 +16,7 @@
 
 from pydantic import BaseModel, Field
 from langchain_core.tools import tool
+from langgraph.config import get_stream_writer
 
 from src.agent.rag.retriever import hybrid_retrieve
 from src.agent.rag.reranker import rerank
@@ -54,7 +55,12 @@ def search_knowledge_base(query: str) -> str:
 
     try:
         # 阶段 1：混合检索（稠密语义 + 稀疏关键词），初召回 15 个候选
-        chunks = hybrid_retrieve(query.strip(), top_k=15)
+        try:
+            writer = get_stream_writer()
+            writer({"type": "tool_progress", "tool": "rag_search", "stage": "retrieving", "query": query[:100]})
+        except Exception:
+            pass
+        chunks = hybrid_retrieve(query.strip(), top_k=15, filter_active=True)
 
         if not chunks:
             return (
@@ -64,17 +70,37 @@ def search_knowledge_base(query: str) -> str:
         # 阶段 2：Cross-Encoder 动态阈值重排序
         # score_threshold=0.5: 只保留分数 ≥ max×0.5 的chunk
         # min_k=3 兜底，max_k=12 上限
+        try:
+            writer = get_stream_writer()
+            writer({"type": "tool_progress", "tool": "rag_search", "stage": "reranking", "candidates": len(chunks)})
+        except Exception:
+            pass
         reranked = rerank(
             query.strip(), chunks,
             top_k=8, max_k=12, min_k=3, score_threshold=0.5,
         )
 
         # 阶段 3：去重 + 截断 + 来源标注，压缩为上下文字符串（最多 4000 tokens）
+        try:
+            writer = get_stream_writer()
+            writer({"type": "tool_progress", "tool": "rag_search", "stage": "compressing", "chunks": len(reranked)})
+        except Exception:
+            pass
         context = compress_context(reranked)
 
         if not context:
+            try:
+                writer = get_stream_writer()
+                writer({"type": "tool_progress", "tool": "rag_search", "stage": "done", "result_len": 0})
+            except Exception:
+                pass
             return "知识库中找到了相关内容，但压缩后为空，请尝试缩小查询范围。"
 
+        try:
+            writer = get_stream_writer()
+            writer({"type": "tool_progress", "tool": "rag_search", "stage": "done", "result_len": len(context) if context else 0})
+        except Exception:
+            pass
         return context
 
     except Exception as e:

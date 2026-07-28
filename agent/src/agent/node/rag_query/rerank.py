@@ -34,9 +34,11 @@
   但保证了系统可用性（混合检索的初始排序本身已具有一定的相关性排序能力）。
 """
 
+import time
 from typing import Any
 
 from langgraph.runtime import Runtime
+from langgraph.config import get_stream_writer
 
 from src.agent.common.context import ContextSchema
 from src.agent.state.rag import RAGState
@@ -83,6 +85,12 @@ async def rerank_node(
     chunks = state.get("retrieved_chunks", [])
     query = state.get("rewritten_query") or state.get("query", "")
 
+    try:
+        writer = get_stream_writer()
+        writer({"type": "query:stage", "stage": "rerank", "status": "running", "message": f"正在重排序 {len(chunks)} 个候选...", "timestamp": time.time()})
+    except Exception:
+        pass
+
     # ----- 候选集为空：无需重排序，直接返回空列表 -----
     if not chunks:
         return {"reranked_chunks": []}
@@ -102,6 +110,11 @@ async def rerank_node(
             min_k=3,             # 兜底下限：保证最少返回量
             score_threshold=0.5, # 分数比率阈值（50% of max）
         )
+        try:
+            writer = get_stream_writer()
+            writer({"type": "query:stage", "stage": "rerank", "status": "completed", "message": f"重排序完成: {len(reranked)} 个结果", "timestamp": time.time()})
+        except Exception:
+            pass
         return {"reranked_chunks": reranked}
     except Exception as e:
         # ----- 重排序失败降级：直接使用原始候选集的前 min_k 个 -----

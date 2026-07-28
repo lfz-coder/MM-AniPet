@@ -17,6 +17,7 @@ import httpx
 from duckduckgo_search import DDGS
 from pydantic import BaseModel, Field
 from langchain_core.tools import tool
+from langgraph.config import get_stream_writer
 
 
 # ---------------------------------------------------------------------------
@@ -61,6 +62,11 @@ async def web_search(query: str) -> str:
             return list(ddgs.text(query, max_results=5))
 
     try:
+        try:
+            writer = get_stream_writer()
+            writer({"type": "tool_progress", "tool": "web_search", "stage": "searching", "query": query[:100]})
+        except Exception:
+            pass
         results = await asyncio.to_thread(_search)
     except Exception as e:
         return f"❌ 搜索失败: {e}"
@@ -75,6 +81,11 @@ async def web_search(query: str) -> str:
             f"   {r['href']}\n"
             f"   {r['body'][:200]}"  # 截断正文至 200 字符
         )
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "web_search", "stage": "done", "result_count": len(results)})
+    except Exception:
+        pass
     return "\n\n".join(lines)
 
 
@@ -98,6 +109,11 @@ async def web_fetch(url: str) -> str:
         str: 提取的纯文本内容（最多 5000 字符），失败时返回错误信息
     """
     # SSRF 防护：URL 安全校验
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "web_fetch", "stage": "validating", "url": url[:100]})
+    except Exception:
+        pass
     from src.agent.sandbox.net_sandbox import net_sandbox
     url_result = net_sandbox.validate_url(url)
     if not url_result.ok:
@@ -105,12 +121,22 @@ async def web_fetch(url: str) -> str:
 
     safe_url = url_result.sanitized_url
     try:
+        try:
+            writer = get_stream_writer()
+            writer({"type": "tool_progress", "tool": "web_fetch", "stage": "fetching", "url": safe_url[:100]})
+        except Exception:
+            pass
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
             resp = await client.get(
                 safe_url, headers={"User-Agent": "Mozilla/5.0"},
             )
             html = resp.text
         # 去除 <script> 标签及其内容（含内联脚本）
+        try:
+            writer = get_stream_writer()
+            writer({"type": "tool_progress", "tool": "web_fetch", "stage": "extracting"})
+        except Exception:
+            pass
         text = re.sub(
             r"<script[^>]*>.*?</script>", "", html, flags=re.DOTALL | re.IGNORECASE
         )
@@ -123,6 +149,12 @@ async def web_fetch(url: str) -> str:
         # 压缩连续空白字符为单个空格
         text = re.sub(r"\s+", " ", text).strip()
         # 截断过长内容
-        return text[:5000] if len(text) > 5000 else text
+        result = text[:5000] if len(text) > 5000 else text
+        try:
+            writer = get_stream_writer()
+            writer({"type": "tool_progress", "tool": "web_fetch", "stage": "done", "result_len": len(result)})
+        except Exception:
+            pass
+        return result
     except httpx.HTTPError as e:
         return f"❌ 获取网页失败: {e}"

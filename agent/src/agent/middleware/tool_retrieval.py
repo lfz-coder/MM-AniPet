@@ -491,6 +491,16 @@ class ToolRetrievalMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
         if cached_tool_names is not None:
             filtered = get_tools_by_names(cached_tool_names)
             if filtered:
+                try:
+                    from langgraph.config import get_stream_writer
+                    writer = get_stream_writer()
+                    writer({
+                        "type": "retrieval",
+                        "cache": "hit",
+                        "tool_count": len(filtered),
+                    })
+                except Exception:
+                    pass
                 return {"_active_tools": filtered}
             # 缓存的工具名全都不再可用（如 MCP 工具断连）→ 继续走检索流程
 
@@ -527,6 +537,16 @@ class ToolRetrievalMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
         _semantic_cache.store(user_message, session_key, tool_names)
 
         # 步骤 5：将筛选后的工具存入 state
+        try:
+            from langgraph.config import get_stream_writer
+            writer = get_stream_writer()
+            writer({
+                "type": "retrieval",
+                "cache": "miss",
+                "tool_count": len(filtered_tools),
+            })
+        except Exception:
+            pass
         return {"_active_tools": filtered_tools}
 
     # =====================================================================

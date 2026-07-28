@@ -1,92 +1,147 @@
-"""Shell 命令执行工具 —— 在子进程中执行系统命令。
+"""
+Shell command execution tool with real-time streaming output.
 
-本模块提供智能体的命令行执行能力，包含以下安全措施：
-- 30 秒超时限制：防止命令无限挂起
-- 输出捕获：stdout 和 stderr 分别捕获并返回
-- 编码容错：UTF-8 解码错误使用替换字符，避免崩溃
-- 工作目录隔离：默认在用户目录下执行
-- 异步执行：使用 asyncio.to_thread 避免阻塞 ASGI 事件循环
-
-安全说明：
-- 此工具的风险等级为 "confirm"，需要用户确认后才执行
-- SafetyGuard 会预先检查命令中的危险模式（如 rm -rf /）
-- 30 秒超时在 SafetyGuard.MAX_EXECUTION_TIME 中定义
+v2: Uses subprocess.Popen with async line-by-line stdout/stderr reading
+    and LangGraph get_stream_writer() for real-time output streaming.
 """
 
 import asyncio
-import subprocess
-import os
-
+import logging
+import time
+from typing import Any
 from pydantic import BaseModel, Field
 from langchain_core.tools import tool
+from langgraph.config import get_stream_writer
+
+logger = logging.getLogger(__name__)
+
+TIMEOUT = 30  # seconds
 
 
 class RunShellInput(BaseModel):
-    """run_shell 工具的参数模型。"""
-    command: str = Field(description="要执行的 Shell 命令字符串")
-    cwd: str = Field(default=None, description="工作目录，默认为用户主目录 ~")
+    command: str = Field(description="Shell command to execute")
+
+
+async def _read_stream(stream, stream_name: str, writer) -> list[str]:
+    """Read lines from a subprocess stream asynchronously, emitting each line."""
+    lines: list[str] = []
+    while True:
+        line = await asyncio.to_thread(stream.readline)
+        if not line:
+            break
+        line = line.rstrip('\n').rstrip('\r')
+        lines.append(line)
+        try:
+            writer({"type": "shell_output", "stream": stream_name, "line": line})
+        except Exception:
+            pass
+    return lines
 
 
 @tool(args_schema=RunShellInput)
-async def run_shell(command: str, cwd: str = None) -> str:
-    """执行 Shell 命令（需要用户确认，30 秒超时，非阻塞异步）。
+async def run_shell(command: str) -> str:
+    """Execute a shell command with real-time output streaming.
 
-    执行流程：
-    1. 展开工作目录中的用户路径（~）
-    2. 在子进程中执行命令（shell=True 模式）
-    3. 捕获 stdout 和 stderr
-    4. 30 秒超时后强制终止
-
-    整个执行过程通过 asyncio.to_thread 卸载到线程池，
-    确保不会阻塞 ASGI 事件循环（不影响其他并发请求和桌面动画）。
-
-    注意事项：
-    - 简单文件读写优先使用 read_file / write_file（更安全，有路径保护）
-    - 创建目录优先使用 create_directory（更安全，自动展开 ~）
-    - 仅在确实需要命令行工具时才用本工具
-
-    返回值格式：
-    - 正常执行：返回 stdout 内容（如有 stderr 则附带 [stderr] 标记）
-    - 无输出：返回退出码 "(exit code: N)"
-    - 超时：返回 "命令执行超时(30秒)"
-
-    Args:
-        command: 要执行的 Shell 命令字符串
-        cwd: 工作目录（可选，默认用户主目录 ~）
-
-    Returns:
-        str: 命令执行结果（stdout + stderr 合并输出，或超时/错误信息）
+    Runs the given command in a subprocess and streams stdout/stderr
+    line-by-line to the frontend via LangGraph custom streaming.
+    30-second timeout. Returns combined output at completion.
     """
-    work_dir = os.path.expanduser(cwd) if cwd else os.path.expanduser("~")
+    writer = get_stream_writer()
+    start_time = time.time()
 
-    def _run():
-        """在线程池中执行的同步子进程调用。"""
+    # Emit start event
+    try:
+        writer({
+            "type": "tool_progress",
+            "tool": "shell",
+            "stage": "running",
+            "command": command[:200],
+        })
+    except Exception:
+        pass
+
+    try:
+        # Use Popen for line-by-line streaming
+        import subprocess
+        process = subprocess.Popen(
+            command,
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+        )
+
+        # Read stdout and stderr concurrently
+        stdout_lines, stderr_lines = await asyncio.gather(
+            _read_stream(process.stdout, "stdout", writer),
+            _read_stream(process.stderr, "stderr", writer),
+        )
+
+        # Wait for process to complete with timeout
         try:
-            result = subprocess.run(
-                command,
-                shell=True,           # 通过 Shell 解释器执行（支持管道、重定向等）
-                cwd=work_dir,         # 设置工作目录
-                capture_output=True,  # 捕获 stdout 和 stderr
-                text=True,            # 以文本模式返回（而非 bytes）
-                timeout=30,           # 30 秒超时
-                encoding="utf-8",
-                errors="replace",     # 解码错误用替换字符，不抛异常
-            )
-            return result
+            returncode = await asyncio.to_thread(process.wait, timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
-            return None  # 超时信号
+            process.kill()
+            await asyncio.to_thread(process.wait)
+            elapsed = (time.time() - start_time) * 1000
+            try:
+                writer({
+                    "type": "tool_progress",
+                    "tool": "shell",
+                    "stage": "timeout",
+                    "elapsed_ms": int(elapsed),
+                })
+            except Exception:
+                pass
+            return f"Command timed out after {TIMEOUT}s\n\nStdout:\n" + "\n".join(stdout_lines)
 
-    # 在线程池中执行，避免阻塞 ASGI 事件循环
-    result = await asyncio.to_thread(_run)
+        elapsed = (time.time() - start_time) * 1000
 
-    if result is None:
-        return "⏰ 命令执行超时(30秒)"
+        # Emit done event
+        try:
+            writer({
+                "type": "tool_progress",
+                "tool": "shell",
+                "stage": "done",
+                "exit_code": returncode,
+                "elapsed_ms": int(elapsed),
+            })
+        except Exception:
+            pass
 
-    out = result.stdout.strip()
-    err = result.stderr.strip()
-    parts = []
-    if out:
-        parts.append(out)
-    if err:
-        parts.append(f"[stderr]\n{err}")
-    return "\n".join(parts) if parts else f"(exit code: {result.returncode})"
+        result_parts = []
+        if stdout_lines:
+            result_parts.append("Stdout:\n" + "\n".join(stdout_lines))
+        if stderr_lines:
+            result_parts.append("Stderr:\n" + "\n".join(stderr_lines))
+        if not result_parts:
+            result_parts.append(f"(exit code: {returncode})")
+
+        return "\n\n".join(result_parts)
+
+    except FileNotFoundError:
+        elapsed = (time.time() - start_time) * 1000
+        try:
+            writer({
+                "type": "tool_progress",
+                "tool": "shell",
+                "stage": "error",
+                "error": f"Command not found: {command.split()[0] if command.split() else command}",
+            })
+        except Exception:
+            pass
+        return f"Command not found: {command}"
+    except Exception as e:
+        elapsed = (time.time() - start_time) * 1000
+        try:
+            writer({
+                "type": "tool_progress",
+                "tool": "shell",
+                "stage": "error",
+                "error": str(e)[:200],
+            })
+        except Exception:
+            pass
+        return f"Shell error: {e}"

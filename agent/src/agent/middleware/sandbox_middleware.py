@@ -200,6 +200,17 @@ class SandboxMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
                 reason=reason,
                 args=args,
             )
+            try:
+                from langgraph.config import get_stream_writer
+                writer = get_stream_writer()
+                writer({
+                    "type": "sandbox",
+                    "action": "blocked",
+                    "tool": tool_name,
+                    "reason": reason,
+                })
+            except Exception:
+                pass
             return reason
 
         # ── 2. 文件系统路径检查 ──────────────────────────────────
@@ -222,6 +233,17 @@ class SandboxMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
                             path=p_str,
                             args=args,
                         )
+                        try:
+                            from langgraph.config import get_stream_writer
+                            writer = get_stream_writer()
+                            writer({
+                                "type": "sandbox",
+                                "action": "blocked",
+                                "tool": tool_name,
+                                "reason": result.message,
+                            })
+                        except Exception:
+                            pass
                         return result.message
 
         # ── 3. Shell 危险命令检测 ────────────────────────────────
@@ -239,6 +261,17 @@ class SandboxMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
                         reason=result.message,
                         args=args,
                     )
+                    try:
+                        from langgraph.config import get_stream_writer
+                        writer = get_stream_writer()
+                        writer({
+                            "type": "sandbox",
+                            "action": "blocked",
+                            "tool": tool_name,
+                            "reason": result.message,
+                        })
+                    except Exception:
+                        pass
                     return result.message
 
         # ── 4. URL SSRF 防护 ─────────────────────────────────────
@@ -257,6 +290,17 @@ class SandboxMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
                         url=str(url),
                         args=args,
                     )
+                    try:
+                        from langgraph.config import get_stream_writer
+                        writer = get_stream_writer()
+                        writer({
+                            "type": "sandbox",
+                            "action": "blocked",
+                            "tool": tool_name,
+                            "reason": result.message,
+                        })
+                    except Exception:
+                        pass
                     return result.message
 
         # 全部通过 → 审计记录放行
@@ -267,4 +311,15 @@ class SandboxMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
             reason="通过安全沙箱校验",
             args=args,
         )
+        try:
+            from langgraph.config import get_stream_writer
+            writer = get_stream_writer()
+            writer({
+                "type": "sandbox",
+                "action": "allowed",
+                "tool": tool_name,
+                "reason": "通过安全沙箱校验",
+            })
+        except Exception:
+            pass
         return ""

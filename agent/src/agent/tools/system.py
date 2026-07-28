@@ -19,6 +19,7 @@ import psutil
 import pyautogui
 from pydantic import BaseModel, Field
 from langchain_core.tools import tool
+from langgraph.config import get_stream_writer
 
 
 # ---------------------------------------------------------------------------
@@ -108,7 +109,17 @@ async def get_system_info(query: str = "") -> str:
             lines.append(f"进程数: {len(psutil.pids())}")
         return lines
 
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "get_system_info", "stage": "sampling"})
+    except Exception:
+        pass
     lines = await asyncio.to_thread(_collect)
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "get_system_info", "stage": "done"})
+    except Exception:
+        pass
     return "\n".join(lines) if lines else "请指定查询类型 (cpu/memory/disk/process)"
 
 

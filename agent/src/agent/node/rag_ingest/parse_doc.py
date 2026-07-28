@@ -24,7 +24,10 @@
 
 import asyncio
 import logging
+import time
 from typing import Any
+
+from langgraph.config import get_stream_writer
 
 from langgraph.runtime import Runtime
 
@@ -69,9 +72,28 @@ async def parse_doc_node(
     """
     # ---------- 前置校验：必须有源路径 ----------
     paths = state.get("source_paths", [])
+
+    writer = get_stream_writer()
+
     if not paths:
         # 空输入 → 立即终止流水线，避免无意义的空运行
+        writer({
+            "type": "ingest:error",
+            "stage": "parse",
+            "message": "No source paths provided",
+            "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+            "timestamp": time.time(),
+        })
         return {"error": "No source paths provided", "done": True}
+
+    writer({
+        "type": "ingest:stage",
+        "stage": "parse",
+        "status": "running",
+        "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+        "progress_pct": 0,
+        "timestamp": time.time(),
+    })
 
     logger.info(f"[parse] 开始解析 {len(paths)} 个源路径: {paths}")
 
@@ -110,6 +132,13 @@ async def parse_doc_node(
     # ---------- 全失败检查 ----------
     if not all_docs:
         # 所有路径均解析失败 → 无法继续流水线，终止并返回错误摘要
+        writer({
+            "type": "ingest:error",
+            "stage": "parse",
+            "message": "; ".join(errors),
+            "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+            "timestamp": time.time(),
+        })
         return {"error": "; ".join(errors), "done": True}
 
     # ---------- 正常返回：传递解析结果给下游 ----------
@@ -118,6 +147,16 @@ async def parse_doc_node(
         f"类型={doc_type}, 标题={title}, "
         f"部分失败={len(errors)}"
     )
+    writer({
+        "type": "ingest:stage",
+        "stage": "parse",
+        "status": "completed",
+        "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+        "progress_pct": 12,
+        "doc_count": len(all_docs),
+        "file_type": doc_type,
+        "timestamp": time.time(),
+    })
     return {
         "parsed_content": all_docs,   # 合并后的页面列表 → 分块节点
         "doc_type": doc_type,          # 文档类型 → 存储节点用于分类索引

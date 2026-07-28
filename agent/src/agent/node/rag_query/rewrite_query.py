@@ -12,9 +12,11 @@
 
 import json
 import logging
+import time
 from typing import Any
 
 from langchain_core.messages import SystemMessage, HumanMessage
+from langgraph.config import get_stream_writer
 from langgraph.runtime import Runtime
 
 from src.agent.common.context import ContextSchema
@@ -78,6 +80,10 @@ async def rewrite_query_node(
         dict: rewritten_query(向后兼容) + query_type + sub_queries
               + keywords + step_back_question
     """
+    writer = get_stream_writer()
+    writer({"type": "query:stage", "stage": "rewrite", "status": "running",
+            "message": "正在分析查询意图...", "timestamp": time.time()})
+
     query = state.get("query", "")
     if not query:
         messages = state.get("messages", [])
@@ -129,6 +135,8 @@ async def rewrite_query_node(
             "step_back_question": "",
         }
 
+    writer({"type": "query:stage", "stage": "rewrite", "status": "completed",
+            "message": "查询分析完成", "timestamp": time.time()})
     return {
         "rewritten_query": result.get("rewritten", query),
         "query_type": result.get("type", "simple_fact"),

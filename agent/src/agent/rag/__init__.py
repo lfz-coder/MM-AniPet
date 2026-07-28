@@ -51,6 +51,7 @@ from src.agent.rag.chunker import (                                           # 
 from src.agent.rag.store import (                                            # 知识库存储（Redis + PostgreSQL）
     store_document, retrieve_dense, retrieve_sparse,
     delete_document, list_documents, get_kb_stats,
+    activate_document_version, _write_to_dlq, purge_old_versions,
 )
 from src.agent.rag.retriever import (                                         # 混合检索
     # 传统函数式接口

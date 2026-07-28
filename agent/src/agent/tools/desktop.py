@@ -18,6 +18,7 @@ import base64
 import pyautogui
 from pydantic import BaseModel, Field
 from langchain_core.tools import tool
+from langgraph.config import get_stream_writer
 
 # 启用 PyAutoGUI 故障安全机制：
 # 将鼠标快速移动到屏幕左上角 (0,0) 会触发 pyautogui.FailSafeException
@@ -85,13 +86,29 @@ async def screenshot(region: str = "full") -> str:
         # 全屏模式
         return pyautogui.screenshot()
 
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "screenshot", "stage": "capturing", "region": region})
+    except Exception:
+        pass
     img = await asyncio.to_thread(_capture)
     # 将 PIL Image 编码为 Base64 PNG（在线程池中执行）
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "screenshot", "stage": "encoding"})
+    except Exception:
+        pass
     def _encode():
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return base64.b64encode(buf.getvalue()).decode()
-    return await asyncio.to_thread(_encode)
+    result = await asyncio.to_thread(_encode)
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "screenshot", "stage": "done"})
+    except Exception:
+        pass
+    return result
 
 
 @tool(args_schema=KeyboardTypeInput)
@@ -111,7 +128,14 @@ async def keyboard_type(text: str) -> str:
         str: 操作确认信息（"✅ 已输入文本 (N字符)"）
     """
     await asyncio.to_thread(pyautogui.typewrite, text, interval=0.02)
-    return f"✅ 已输入文本 ({len(text)}字符)"
+    total = len(text)
+    for i in range(len(text)):
+        try:
+            writer = get_stream_writer()
+            writer({"type": "tool_progress", "tool": "keyboard_type", "stage": "typing", "typed": i + 1, "total": total})
+        except Exception:
+            pass
+    return f"✅ 已输入文本 ({total}字符)"
 
 
 @tool(args_schema=MouseClickInput)

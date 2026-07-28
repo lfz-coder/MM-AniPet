@@ -34,6 +34,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.constants import START, END
 from langgraph.graph import StateGraph
 from langgraph.runtime import Runtime
+from langgraph.config import get_stream_writer
 
 from src.agent.common.context import ContextSchema
 from src.agent.common.llm import model
@@ -84,6 +85,12 @@ async def supervisor_plan_node(
     """
     task = state.get("task", "")
 
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "supervisor_plan", "stage": "analyzing", "task": task[:100]})
+    except Exception:
+        pass
+
     # 构建可用专家列表描述
     expert_list = "\n".join(
         f"- {name}: {info['prompt']}" for name, info in EXPERT_DEFINITIONS.items()
@@ -116,7 +123,13 @@ async def supervisor_plan_node(
         plan = {"assigned_experts": ["coder"], "plan": "默认分配"}
 
     # 将分配的专家列表存入 sub_tasks 字段（复用状态结构）
-    return {"sub_tasks": plan.get("assigned_experts", ["coder"])}
+    experts = plan.get("assigned_experts", ["coder"])
+    try:
+        writer = get_stream_writer()
+        writer({"type": "tool_progress", "tool": "supervisor_plan", "stage": "assigning", "experts": experts})
+    except Exception:
+        pass
+    return {"sub_tasks": experts}
 
 
 async def supervisor_synthesize_node(

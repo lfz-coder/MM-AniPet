@@ -24,7 +24,10 @@
 
 import asyncio
 import logging
+import time
 from typing import Any
+
+from langgraph.config import get_stream_writer
 
 from langgraph.runtime import Runtime
 
@@ -73,8 +76,27 @@ async def chunk_doc_node(
     # 优先使用 preprocessed_docs（经过预处理管道），若不存在则回退到
     # parsed_content（兼容跳过预处理节点的旧流水线）
     docs = state.get("preprocessed_docs") or state.get("parsed_content", [])
+
+    writer = get_stream_writer()
+
     if not docs:
+        writer({
+            "type": "ingest:error",
+            "stage": "chunk",
+            "message": "No documents to chunk",
+            "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+            "timestamp": time.time(),
+        })
         return {"error": "No documents to chunk", "done": True}
+
+    writer({
+        "type": "ingest:stage",
+        "stage": "chunk",
+        "status": "running",
+        "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+        "progress_pct": 25,
+        "timestamp": time.time(),
+    })
 
     logger.info(f"[chunk] 开始分块，共 {len(docs)} 个 Document...")
 
@@ -97,4 +119,14 @@ async def chunk_doc_node(
     stats["total_tokens"] = sum(c.metadata.get("token_count", 0) for c in chunks)
 
     logger.info(f"[chunk] 分块完成: {len(chunks)} 个语义块, {stats['total_tokens']} tokens")
+    writer({
+        "type": "ingest:stage",
+        "stage": "chunk",
+        "status": "completed",
+        "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+        "progress_pct": 38,
+        "chunk_count": len(chunks),
+        "strategy_name": chunks[0].metadata.get("chunk_strategy", "unknown") if chunks else "unknown",
+        "timestamp": time.time(),
+    })
     return {"chunks": chunks, "stats": stats}

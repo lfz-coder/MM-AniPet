@@ -28,7 +28,10 @@
 
 import asyncio
 import logging
+import time
 from typing import Any
+
+from langgraph.config import get_stream_writer
 
 from langgraph.runtime import Runtime
 
@@ -74,26 +77,69 @@ async def embed_chunk_node(
     """
     # ---------- 获取上游输出：校验后的语义块列表 ----------
     chunks = state.get("chunks", [])
+
+    writer = get_stream_writer()
+
     if not chunks:
         # 空 chunks → 无可嵌入内容，终止流水线
+        writer({
+            "type": "ingest:error",
+            "stage": "embed",
+            "message": "No chunks to embed",
+            "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+            "timestamp": time.time(),
+        })
         return {"error": "No chunks to embed", "done": True}
+
+    writer({
+        "type": "ingest:stage",
+        "stage": "embed",
+        "status": "running",
+        "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+        "progress_pct": 75,
+        "timestamp": time.time(),
+    })
 
     logger.info(f"[embed] 开始向量化 {len(chunks)} 个语义块 (首次调用需加载模型 ~2GB)...")
 
     try:
         # ---------- 提取所有 chunk 的纯文本内容 ----------
         texts = [c.page_content for c in chunks]
+        total = len(texts)
+        batch_size = 8
+        all_embeddings = []
 
-        # ---------- 批量调用嵌入模型（线程池卸载）----------
+        # ---------- 分批调用嵌入模型（线程池卸载）----------
         # embed_texts 内部调用 SentenceTransformer.encode()，是同步阻塞调用
         # 使用 asyncio.to_thread 卸载到线程池，避免阻塞 ASGI 事件循环
-        embeddings = await asyncio.to_thread(embed_texts, texts)
+        for i in range(0, total, batch_size):
+            batch = texts[i:i + batch_size]
+            current = min(i + batch_size, total)
+            batch_embeddings = await asyncio.to_thread(embed_texts, batch)
+            all_embeddings.extend(batch_embeddings)
+
+            writer({
+                "type": "ingest:chunk_progress",
+                "stage": "embed",
+                "current": current,
+                "total": total,
+                "progress_pct": 75 + int((current / total) * 13),
+                "timestamp": time.time(),
+            })
 
         # ---------- 将嵌入向量传递给下游存储节点 ----------
         # 转为标准 Python list[float] 以便 JSON 序列化和 state 传递
-        vector_list = [e.tolist() if hasattr(e, "tolist") else list(e) for e in embeddings]
+        vector_list = [e.tolist() if hasattr(e, "tolist") else list(e) for e in all_embeddings]
 
         logger.info(f"[embed] 向量化完成: {len(vector_list)} 个向量")
+        writer({
+            "type": "ingest:stage",
+            "stage": "embed",
+            "status": "completed",
+            "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+            "progress_pct": 88,
+            "timestamp": time.time(),
+        })
         return {
             "embeddings": vector_list,
             "embedding_count": len(vector_list),
@@ -101,4 +147,11 @@ async def embed_chunk_node(
     except Exception as e:
         # 嵌入生成异常降级：返回空向量列表 + 错误信息
         # 下游节点可据此选择仅依赖 PostgreSQL 全文索引完成存储
-        return {"embeddings": [], "embedding_count": 0, "error": str(e)}
+        writer({
+            "type": "ingest:error",
+            "stage": "embed",
+            "message": str(e),
+            "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+            "timestamp": time.time(),
+        })
+        return {"embeddings": [], "embedding_count": 0, "embed_error": str(e)}

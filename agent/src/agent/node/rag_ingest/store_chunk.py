@@ -35,13 +35,15 @@
 
 import asyncio
 import logging
+import time
 from typing import Any
 
+from langgraph.config import get_stream_writer
 from langgraph.runtime import Runtime
 
 from src.agent.common.context import ContextSchema
 from src.agent.state.rag import RAGIngestState
-from src.agent.rag.store import store_document
+from src.agent.rag.store import store_document, activate_document_version
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +126,8 @@ async def store_chunk_node(
     # ---------- 提取必备数据 ----------
     chunks = state.get("chunks", [])
     stats = state.get("stats", {})
-    embeddings = state.get("embeddings", [])  # 由 embed_chunk_node 生成
+    embeddings = state.get("embeddings", [])
+    writer = get_stream_writer()
 
     # 从 stats 中提取元数据（由 parse_doc_node 写入）
     file_path = stats.get("file_path", "")
@@ -136,7 +139,6 @@ async def store_chunk_node(
 
     # ---------- 前置校验：必须同时具备 chunks 和 file_path ----------
     if not chunks or not file_path:
-        # 缺少核心数据 → 无法执行存储，终止流水线
         return {"error": "No chunks or file path", "done": True}
 
     logger.info(
@@ -144,17 +146,22 @@ async def store_chunk_node(
         f"(含 {len(embeddings)} 个预计算向量)..."
     )
 
+    # ── StreamWriter: 阶段开始 ──
+    writer({
+        "type": "ingest:stage",
+        "stage": "store",
+        "status": "running",
+        "doc_path": file_path,
+        "progress_pct": 88,
+        "chunk_count": len(chunks),
+        "timestamp": time.time(),
+    })
+
     # ── 带指数退避的重试循环 ──
     last_error: Exception | None = None
 
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            # store_document 内部：
-            #   1. 通过 file_hash 检查文档是否已摄入（去重）
-            #   2. 将预计算向量写入 PG pgvector 列（持久化副本）
-            #   3. 将向量写入 Redis HNSW 索引（热缓存）
-            #   4. PostgreSQL GIN 索引自动加速全文搜索
-            #   事务安全：异常时自动 rollback，不会留下 aborted 脏事务
             doc_id = await asyncio.to_thread(
                 store_document,
                 file_path=file_path,
@@ -165,19 +172,38 @@ async def store_chunk_node(
                 embeddings=embeddings if embeddings else None,
             )
 
+            # ── v2 新增：原子激活文档版本 ──
+            await asyncio.to_thread(activate_document_version, doc_id)
+
             # 成功 → 跳出重试循环
             stats["doc_id"] = doc_id
-            logger.info(f"[store] 存储完成: doc_id={doc_id}, chunks={len(chunks)}")
-            return {"stats": stats, "done": True}
+            doc_version = state.get("doc_version", 1)
+
+            logger.info(
+                f"[store] 存储完成并激活: doc_id={doc_id}, "
+                f"version={doc_version}, chunks={len(chunks)}"
+            )
+
+            # ── StreamWriter: 阶段完成 ──
+            writer({
+                "type": "ingest:stage",
+                "stage": "store",
+                "status": "completed",
+                "doc_id": doc_id,
+                "version": doc_version,
+                "total_chunks": len(chunks),
+                "progress_pct": 100,
+                "timestamp": time.time(),
+            })
+
+            return {"stats": stats, "done": True, "status": "ready"}
 
         except Exception as e:
             last_error = e
 
             if not _is_retryable(e) or attempt >= MAX_RETRIES:
-                # 不可重试 或 已达最大重试次数 → 终止
                 break
 
-            # 可重试 → 指数退避
             delay = RETRY_BASE_DELAY * (2 ** (attempt - 1))
             logger.warning(
                 f"[store] 瞬时错误，{delay:.1f}s 后重试 "
@@ -185,6 +211,15 @@ async def store_chunk_node(
             )
             await asyncio.sleep(delay)
 
-    # ── 所有重试均失败，返回错误 ──
+    # ── 所有重试均失败 ──
     logger.error(f"[store] 存储失败（已重试 {MAX_RETRIES} 次）: {last_error}")
-    return {"error": str(last_error), "done": True}
+
+    writer({
+        "type": "ingest:error",
+        "stage": "store",
+        "message": str(last_error),
+        "doc_path": file_path,
+        "timestamp": time.time(),
+    })
+
+    return {"error": str(last_error), "done": True, "status": "failed"}

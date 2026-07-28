@@ -30,8 +30,11 @@ Chunk 后置校验与过滤节点 —— RAG 文档摄入流水线第六阶段�
 
 import logging
 import re
+import time
 from difflib import SequenceMatcher
 from typing import Any
+
+from langgraph.config import get_stream_writer
 
 from langgraph.runtime import Runtime
 
@@ -67,8 +70,27 @@ async def validate_chunk_node(
             - 空输入/全部无效：{"error": str, "done": True}。
     """
     chunks = state.get("chunks", [])
+
+    writer = get_stream_writer()
+
     if not chunks:
+        writer({
+            "type": "ingest:error",
+            "stage": "validate",
+            "message": "No chunks to validate",
+            "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+            "timestamp": time.time(),
+        })
         return {"error": "No chunks to validate", "done": True}
+
+    writer({
+        "type": "ingest:stage",
+        "stage": "validate",
+        "status": "running",
+        "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+        "progress_pct": 62,
+        "timestamp": time.time(),
+    })
 
     total = len(chunks)
     logger.info(f"[validate] 开始校验 {total} 个 chunk...")
@@ -132,6 +154,13 @@ async def validate_chunk_node(
         kept.append(chunk)
 
     if not kept:
+        writer({
+            "type": "ingest:error",
+            "stage": "validate",
+            "message": f"All {total} chunks failed validation: {removed_reasons}",
+            "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+            "timestamp": time.time(),
+        })
         return {
             "error": f"All {total} chunks failed validation: {removed_reasons}",
             "done": True,
@@ -153,6 +182,17 @@ async def validate_chunk_node(
         f"(移除 {removed_count}: {removed_reasons}), "
         f"平均质量 {stats['validation_stats']['avg_quality_score']} 分"
     )
+    writer({
+        "type": "ingest:stage",
+        "stage": "validate",
+        "status": "completed",
+        "doc_path": state.get("stats", {}).get("file_path", state.get("source_paths", [""])[0]),
+        "progress_pct": 75,
+        "kept": stats["validation_stats"]["kept"],
+        "removed": stats["validation_stats"]["removed"],
+        "avg_quality": stats["validation_stats"]["avg_quality_score"],
+        "timestamp": time.time(),
+    })
     return {"chunks": kept, "stats": stats}
 
 

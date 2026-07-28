@@ -8,6 +8,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -64,6 +65,17 @@ static QString comboStyle() {
         "QComboBox::drop-down{border:none;width:24px;}"
     ).arg(Theme::kBgCard, Theme::kBorder, QString::number(Theme::kRadiusMd))
      .arg(QString::number(Theme::kFontBody), Theme::kTextPrimary, Theme::kAccent);
+}
+
+static QString browseBtnStyle() {
+    return QStringLiteral(
+        "QPushButton{background:%1;color:%2;border:1px solid %3;"
+        "border-radius:%4px;padding:6px 10px;font-size:%5px;}"
+        "QPushButton:hover{background:%6;border-color:%7;}"
+    ).arg(Theme::kBgCard, Theme::kAccent, Theme::kAccent)
+     .arg(QString::number(Theme::kRadiusMd),
+          QString::number(Theme::kFontCaption),
+          Theme::kBgHover, Theme::kAccent);
 }
 
 static QString spinStyle() {
@@ -157,13 +169,34 @@ SettingsDialog::SettingsDialog(QWidget *parent)
     spineGroup->setStyleSheet(groupBoxStyle());
     auto *sf = new QFormLayout(spineGroup);
     sf->setSpacing(Theme::kSpacingSm);
-    sf->addRow(QStringLiteral("Spine 路径"), &m_spinePathEdit);
+    // Spine 路径行：[路径输入框 + 浏览按钮]
+    auto *spinePathRow = new QHBoxLayout;
+    spinePathRow->setSpacing(4);
+    spinePathRow->addWidget(&m_spinePathEdit, 1);
+    m_spineBrowseBtn.setText(QStringLiteral("浏览…"));
+    m_spineBrowseBtn.setStyleSheet(browseBtnStyle());
+    m_spineBrowseBtn.setCursor(Qt::PointingHandCursor);
+    spinePathRow->addWidget(&m_spineBrowseBtn);
+    sf->addRow(QStringLiteral("Spine 路径"), spinePathRow);
     sf->addRow(QStringLiteral("角色素材"), &m_spineCharCombo);
     sf->addRow(QStringLiteral("动画数量"), &m_animCountLabel);
     sf->addRow(QStringLiteral("动画列表"), &m_animListLabel);
 
+    // Spine 路径输入完毕 → 扫描角色
     connect(&m_spinePathEdit, &QLineEdit::editingFinished,
             this, &SettingsDialog::scanCharacters);
+
+    // Spine 浏览按钮 → 打开目录选择对话框
+    connect(&m_spineBrowseBtn, &QPushButton::clicked, this, [this]() {
+        QString dir = QFileDialog::getExistingDirectory(
+            this, QStringLiteral("选择 Spine 资源目录"),
+            m_spinePathEdit.text(),
+            QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+        if (!dir.isEmpty()) {
+            m_spinePathEdit.setText(dir);
+            scanCharacters();
+        }
+    });
     connect(&m_spineCharCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, [this](int idx) {
         if (idx < 0) return;
@@ -215,7 +248,25 @@ SettingsDialog::SettingsDialog(QWidget *parent)
     mcpGroup->setStyleSheet(groupBoxStyle());
     auto *mcpLayout = new QFormLayout(mcpGroup);
     mcpLayout->setSpacing(Theme::kSpacingSm);
-    mcpLayout->addRow(QStringLiteral("配置文件"), &m_mcpConfigPathEdit);
+    // MCP 配置文件路径行：[路径输入框 + 浏览按钮]
+    auto *mcpPathRow = new QHBoxLayout;
+    mcpPathRow->setSpacing(4);
+    mcpPathRow->addWidget(&m_mcpConfigPathEdit, 1);
+    m_mcpBrowseBtn.setText(QStringLiteral("浏览…"));
+    m_mcpBrowseBtn.setStyleSheet(browseBtnStyle());
+    m_mcpBrowseBtn.setCursor(Qt::PointingHandCursor);
+    mcpPathRow->addWidget(&m_mcpBrowseBtn);
+    mcpLayout->addRow(QStringLiteral("配置文件"), mcpPathRow);
+
+    // MCP 浏览按钮 → 打开 JSON 文件选择对话框
+    connect(&m_mcpBrowseBtn, &QPushButton::clicked, this, [this]() {
+        QString file = QFileDialog::getOpenFileName(
+            this, QStringLiteral("选择 MCP 配置文件"),
+            m_mcpConfigPathEdit.text(),
+            QStringLiteral("JSON 文件 (*.json);;所有文件 (*)"));
+        if (!file.isEmpty())
+            m_mcpConfigPathEdit.setText(file);
+    });
     mcpLayout->addRow(QStringLiteral("状态"), &m_mcpStatusLabel);
 
     auto *mcpBtnRow = new QHBoxLayout();

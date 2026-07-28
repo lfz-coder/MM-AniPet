@@ -23,6 +23,7 @@ from typing import Any
 
 from langgraph.constants import START, END
 from langgraph.graph import StateGraph
+from langgraph.config import get_stream_writer
 
 from src.agent.common.context import ContextSchema
 from src.agent.state.task import TaskState
@@ -54,9 +55,18 @@ async def chain_execute_all(state: TaskState) -> dict[str, Any]:
     new_steps: list[dict] = []        # 本轮新增的执行步骤记录
     result_messages: list[dict] = []  # 本轮生成的工具结果消息
 
-    for tc in state.get("tool_uses", []):
+    tool_uses = state.get("tool_uses", [])
+    total = len(tool_uses)
+
+    for idx, tc in enumerate(tool_uses):
         tool_name = tc["name"]
         tool_input = tc.get("input", {})
+
+        try:
+            writer = get_stream_writer()
+            writer({"type": "tool_progress", "tool": "chain_execute", "stage": "executing", "tool_name": tool_name, "step": idx + 1, "total": total})
+        except Exception:
+            pass
 
         try:
             # 通过工具注册中心的 execute_tool 统一执行
