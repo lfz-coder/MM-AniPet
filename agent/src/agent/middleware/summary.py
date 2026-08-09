@@ -27,6 +27,227 @@ Store 策略（与旧 chat_node 一致）：
     agent = create_agent(..., middleware=[SummaryMiddleware()])
 """
 
+"""
+    效果:    
+    原始消息列表（假设有7轮对话，超过阈值）
+    # 阈值设定：MIN_RECENT_TURNS = 4（保留最近4轮）
+    messages = [
+        # ========== 系统消息 ==========
+        SystemMessage(content="你是一个天气助手，可以查询天气、温度、空气质量"),
+        
+        # ========== 第1轮：纯对话 ==========
+        HumanMessage(content="你好"),
+        AIMessage(content="你好！请问需要查询哪里的天气？"),
+        
+        # ========== 第2轮：工具调用（北京天气） ==========
+        HumanMessage(content="北京今天天气怎么样？"),
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "id": "call_001",
+                "name": "get_weather",
+                "args": {"city": "北京", "date": "2026-08-08"}
+            }]
+        ),
+        ToolMessage(
+            content="北京今天晴天，气温25-32°C，空气质量良",
+            tool_call_id="call_001"
+        ),
+        AIMessage(content="北京今天晴天，气温25-32°C，空气质量良，适合户外活动。"),
+        
+        # ========== 第3轮：纯对话 ==========
+        HumanMessage(content="那上海呢？"),
+        AIMessage(content="上海今天多云，气温26-30°C，空气质量优。"),
+        
+        # ========== 第4轮：工具调用（深圳天气） ==========
+        HumanMessage(content="深圳天气如何？"),
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "id": "call_002",
+                "name": "get_weather",
+                "args": {"city": "深圳", "date": "2026-08-08"}
+            }]
+        ),
+        ToolMessage(
+            content="深圳今天阵雨，气温27-31°C，湿度80%",
+            tool_call_id="call_002"
+        ),
+        AIMessage(content="深圳今天有阵雨，气温27-31°C，湿度较大，建议带伞。"),
+        
+        # ========== 第5轮：工具调用（广州+空气质量） ==========
+        HumanMessage(content="广州天气和空气质量怎么样？"),
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "id": "call_003",
+                "name": "get_weather",
+                "args": {"city": "广州", "date": "2026-08-08"}
+            }]
+        ),
+        ToolMessage(
+            content="广州今天多云转晴，气温28-33°C",
+            tool_call_id="call_003"
+        ),
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "id": "call_004",
+                "name": "get_air_quality",
+                "args": {"city": "广州"}
+            }]
+        ),
+        ToolMessage(
+            content="广州空气质量指数AQI=85，等级良",
+            tool_call_id="call_004"
+        ),
+        AIMessage(content="广州今天多云转晴，气温28-33°C，空气质量良（AQI 85），适合出行。"),
+        
+        # ========== 第6轮：纯对话 ==========
+        HumanMessage(content="那哪个城市最适合旅游？"),
+        AIMessage(content="根据天气情况，北京和广州天气都不错，但北京更晴朗。"),
+        
+        # ========== 第7轮：纯对话 ==========
+        HumanMessage(content="好的，谢谢"),
+        AIMessage(content="不客气！祝您旅途愉快！"),
+    ]
+    
+    ///////////////////////////////////////////////////////////////////
+    Step 1: _messages_to_pairs() 处理
+    ///////////////////////////////////////////////////////////////////
+    # 调用 _messages_to_pairs(messages)
+    
+    pairs, unpaired = _messages_to_pairs(messages)
+    
+    # 结果：
+    pairs = [
+        # 第1轮（纯对话）
+        ("你好", "你好！请问需要查询哪里的天气？"),
+        
+        # 第3轮（纯对话）
+        ("那上海呢？", "上海今天多云，气温26-30°C，空气质量优。"),
+        
+        # 第6轮（纯对话）
+        ("那哪个城市最适合旅游？", "根据天气情况，北京和广州天气都不错，但北京更晴朗。"),
+        
+        # 第7轮（纯对话）
+        ("好的，谢谢", "不客气！祝您旅途愉快！"),
+    ]
+    
+    unpaired = [
+        # ===== 第2轮（北京天气 - 工具调用） =====
+        HumanMessage(content="北京今天天气怎么样？"),
+        AIMessage(tool_calls=[{"id": "call_001", "name": "get_weather", ...}]),
+        ToolMessage(content="北京今天晴天...", tool_call_id="call_001"),
+        AIMessage(content="北京今天晴天，气温25-32°C..."),
+        
+        # ===== 第4轮（深圳天气 - 工具调用） =====
+        HumanMessage(content="深圳天气如何？"),
+        AIMessage(tool_calls=[{"id": "call_002", "name": "get_weather", ...}]),
+        ToolMessage(content="深圳今天阵雨...", tool_call_id="call_002"),
+        AIMessage(content="深圳今天有阵雨，气温27-31°C..."),
+        
+        # ===== 第5轮（广州天气+空气质量 - 多工具调用） =====
+        HumanMessage(content="广州天气和空气质量怎么样？"),
+        AIMessage(tool_calls=[{"id": "call_003", "name": "get_weather", ...}]),
+        ToolMessage(content="广州今天多云转晴...", tool_call_id="call_003"),
+        AIMessage(tool_calls=[{"id": "call_004", "name": "get_air_quality", ...}]),
+        ToolMessage(content="广州空气质量指数AQI=85...", tool_call_id="call_004"),
+        AIMessage(content="广州今天多云转晴，气温28-33°C，空气质量良..."),
+    ]
+    
+    ///////////////////////////////////////////////////////////////////
+    Step 2: 生成摘要（压缩旧轮次）
+    ///////////////////////////////////////////////////////////////////
+    
+    因为 len(pairs) = 4，刚好等于阈值 MIN_RECENT_TURNS = 4，所以不需要摘要。
+    但如果超过阈值，比如 pairs 有 6 轮，则会：
+    
+    # 假设 pairs 有 6 轮
+    older_pairs = pairs[:-4]  # 前2轮 → 生成摘要
+    recent_pairs = pairs[-4:]  # 最近4轮 → 保留原文
+    
+    # 前2轮生成摘要
+    older_pairs = [
+        ("你好", "你好！请问需要查询哪里的天气？"),
+        ("那上海呢？", "上海今天多云，气温26-30°C，空气质量优。"),
+    ]
+    
+    fresh_summary = "用户打招呼后咨询了北京、上海、深圳、广州等城市的天气情况，助手逐一回答。"
+    
+    # 合并已有摘要
+    existing_summary = state.get("summary", "")  # 假设之前已有："用户之前询问过天气"
+    merged_summary = "用户之前询问过天气；用户打招呼后咨询了北京、上海、深圳、广州等城市的天气情况，助手逐一回答。"
+
+    ///////////////////////////////////////////////////////////////////    
+    Step 3: 重建 rebuilt
+    ///////////////////////////////////////////////////////////////////
+    
+    # 保留系统消息
+    system_msgs = [SystemMessage(content="你是一个天气助手...")]
+    rebuilt = [
+        SystemMessage(content="你是一个天气助手，可以查询天气、温度、空气质量"),
+    ]
+    
+    # 插入摘要
+    rebuilt.append(SystemMessage(content="[之前的对话摘要] 用户之前询问过天气；用户打招呼后咨询了北京、上海、深圳、广州等城市的天气情况，助手逐一回答。"))
+    
+    # 添加最近4轮对话（保留原文）
+    recent_pairs = pairs[-4:]  # 取最近4轮
+    for u, a in recent_pairs:
+        rebuilt.append(HumanMessage(content=u))
+        rebuilt.append(AIMessage(content=a))
+    
+    # 添加所有 unpaired（工具调用相关，必须完整保留）
+    rebuilt.extend(unpaired)
+    
+    ///////////////////////////////////////////////////////////////////
+    Step 4: 最终的 rebuilt 结构
+    ///////////////////////////////////////////////////////////////////
+    
+    rebuilt = [
+        # ========== 1. 系统消息 ==========
+        SystemMessage(content="你是一个天气助手，可以查询天气、温度、空气质量"),
+        
+        # ========== 2. 摘要（压缩的旧对话） ==========
+        SystemMessage(content="[之前的对话摘要] 用户之前询问过天气；用户打招呼后咨询了北京、上海、深圳、广州等城市的天气情况，助手逐一回答。"),
+        
+        # ========== 3. 最近4轮对话（保留原文） ==========
+        # 第3轮（纯对话）
+        HumanMessage(content="那上海呢？"),
+        AIMessage(content="上海今天多云，气温26-30°C，空气质量优。"),
+        
+        # 第6轮（纯对话）
+        HumanMessage(content="那哪个城市最适合旅游？"),
+        AIMessage(content="根据天气情况，北京和广州天气都不错，但北京更晴朗。"),
+        
+        # 第7轮（纯对话）
+        HumanMessage(content="好的，谢谢"),
+        AIMessage(content="不客气！祝您旅途愉快！"),
+        
+        # ========== 4. 所有工具调用（完整保留） ==========
+        # 第2轮（北京天气）
+        HumanMessage(content="北京今天天气怎么样？"),
+        AIMessage(tool_calls=[{"id": "call_001", "name": "get_weather", "args": {"city": "北京", "date": "2026-08-08"}}]),
+        ToolMessage(content="北京今天晴天，气温25-32°C，空气质量良", tool_call_id="call_001"),
+        AIMessage(content="北京今天晴天，气温25-32°C，空气质量良，适合户外活动。"),
+        
+        # 第4轮（深圳天气）
+        HumanMessage(content="深圳天气如何？"),
+        AIMessage(tool_calls=[{"id": "call_002", "name": "get_weather", "args": {"city": "深圳", "date": "2026-08-08"}}]),
+        ToolMessage(content="深圳今天阵雨，气温27-31°C，湿度80%", tool_call_id="call_002"),
+        AIMessage(content="深圳今天有阵雨，气温27-31°C，湿度较大，建议带伞。"),
+        
+        # 第5轮（广州天气+空气质量）
+        HumanMessage(content="广州天气和空气质量怎么样？"),
+        AIMessage(tool_calls=[{"id": "call_003", "name": "get_weather", "args": {"city": "广州", "date": "2026-08-08"}}]),
+        ToolMessage(content="广州今天多云转晴，气温28-33°C", tool_call_id="call_003"),
+        AIMessage(tool_calls=[{"id": "call_004", "name": "get_air_quality", "args": {"city": "广州"}}]),
+        ToolMessage(content="广州空气质量指数AQI=85，等级良", tool_call_id="call_004"),
+        AIMessage(content="广州今天多云转晴，气温28-33°C，空气质量良（AQI 85），适合出行。"),
+    ]
+"""
+
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
@@ -132,8 +353,8 @@ def _messages_to_pairs(messages: list[BaseMessage]) -> tuple[list[tuple[str, str
         if isinstance(msg, HumanMessage):
             if i + 1 < len(messages) and isinstance(messages[i + 1], AIMessage):
                 ai_msg = messages[i + 1]
-                # 带 tool_calls 的 AIMessage 不能压缩——其 tool_call_id 必须与后续
-                # ToolMessage 保持绑定。破坏这个结构会导致 OpenAI API 400 错误。
+                # 带 tool_calls 的 AIMessage 不能压缩 —— 其 tool_call_id 必须与后续
+                # ToolMessage 保持绑定。如果破坏这个结构会导致 OpenAI API 400 错误。
                 if hasattr(ai_msg, "tool_calls") and ai_msg.tool_calls:
                     unpaired.append(msg)
                     unpaired.append(ai_msg)
@@ -157,7 +378,7 @@ async def _summarize_pairs(pairs: list[tuple[str, str]]) -> str:
     """将对话轮次压缩为摘要。"""
     if not pairs:
         return ""
-    lines = [f"主人: {u[:200]}" + (f"\n小咪: {a[:200]}" if a else "") for u, a in pairs]
+    lines = [f"user: {u[:200]}" + (f"\nai: {a[:200]}" if a else "") for u, a in pairs]
     try:
         response = await model.ainvoke([
             SystemMessage(content="你是对话摘要专家，用1-2句中文总结核心内容。"),
@@ -201,6 +422,7 @@ class SummaryMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
         - Store 只存摘要 → 轻量、跨线程可恢复
 
     新版 API：state_schema = AniPetState 让 state 参数获得完整类型提示。
+    这是后续细分职责 State 的标准做法【后续可以进行调整】
     """
 
     state_schema = AniPetState

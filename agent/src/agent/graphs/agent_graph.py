@@ -362,7 +362,7 @@ def _build_system_prompt() -> SystemMessage:
     - Few-shot 示例（正确/错误对照）
     - 错误回传处理指导
     - 人机确认等待指导
-    - 可用技能列表（L1 元数据注入，每个技能约 100 token）
+    - 可用技能SKILL列表（L1 元数据注入，每个技能约 100 token）
 
     占位符填充策略：
     - {pet_name}: 从上下文传入的宠物名称（默认"小麦"）
@@ -450,10 +450,11 @@ _all_agent_tools = _collect_all_tools()
 agent_graph = create_agent(
     model=model,
     tools=_all_agent_tools,
+    # 后续考量 : 如果使用动态系统提示词，使用动态提示词时，创建 Agent 的参数里不能再写固定的system_prompt，如果写了固定文本就变成静态提示词，动态逻辑不会生效。想要实现动态生成，必须依靠专属中间件。
+    # 所以，需要实现一个中间件来实现系统提示词的动态注入，便于更好应对相关的场景，减少无关信息过多带来的幻读，以及相关重复逻辑，COL 选择等等
     system_prompt=_build_system_prompt(),
     state_schema=AniPetState,
     context_schema=ContextSchema,
-    # checkpointer removed — langgraph-api 0.10+ manages persistence automatically
     middleware=[
         SummaryMiddleware(),                # Layer 1: before_model 上下文管理
         ToolRetrievalMiddleware(),          # Layer 2: before_model RAG 工具筛选

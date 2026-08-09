@@ -90,43 +90,81 @@ ENABLE_SEMANTIC_CACHE = True
 # 用户意图提炼（可选优化）
 # ==========================================================================
 
-async def _refine_user_intent(user_message: str) -> str:
-    """用轻量级 LLM 调用将用户消息提炼为工具检索关键词。
+async def _refine_user_intent(
+    user_message: str,
+    messages: list[BaseMessage] | None = None,
+) -> str:
+    """用轻量级 LLM 调用将用户消息提炼为工具检索关键词，支持上下文指代消解。
 
-    目标：从长聊天消息中提取核心任务意图，去除闲聊和无关内容。
-    例如：
-        "小咪小咪，你能帮我把桌面上的临时文件都清理掉吗？谢谢啦~"
-        → "清理桌面临时文件"
+    核心改进：当提供 messages 时，会从历史对话中提取上下文窗口，
+    让 LLM 能够消解代词、省略和指代，生成完整无歧义的检索查询。
 
-    如果 ENABLE_INTENT_REFINEMENT 为 False，直接返回原始消息。
+    工作模式：
+        - 有上下文 + LLM 模式：根据对话历史改写模糊追问为完整查询
+          例："过两天的是怎么样的" + 前文"查看明天的天气情况"
+          → "查询后天天气情况"
+        - 无上下文 + LLM 模式：与旧版行为一致，直接提取意图
+        - 非 LLM 模式（ENABLE_INTENT_REFINEMENT=False）：拼接上下文后返回
 
     Args:
-        user_message: 用户的原始消息文本
+        user_message: 用户的最新消息文本
+        messages: 完整对话历史（可选，用于上下文指代消解）
 
     Returns:
         str: 提炼后的意图关键词（用于向量检索）
     """
-    if not ENABLE_INTENT_REFINEMENT:
-        return user_message
-
-    # 过滤掉无效或过短的输入，防止无意义的查询进入后续处理流程
+    # 过滤掉无效或过短的输入
     if not user_message or len(user_message.strip()) < 3:
         return user_message
 
+    # 构建上下文窗口（仅当存在多轮对话时）
+    context = ""
+    if messages and len(messages) > 1:
+        context = _build_context_window(messages, max_turns=3)
+
+    # ------------------------------------------------------------------
+    # 非 LLM 模式：直接拼接上下文 + 当前追问作为检索查询
+    # ------------------------------------------------------------------
+    if not ENABLE_INTENT_REFINEMENT:
+        if context:
+            return f"{context}\n当前追问：{user_message}"
+        return user_message
+
+    # ------------------------------------------------------------------
+    # LLM 模式：用上下文做指代消解，改写为完整查询
+    # ------------------------------------------------------------------
     try:
         from langchain_core.messages import SystemMessage
-        response = await model.ainvoke([
-            SystemMessage(content=(
+
+        if context:
+            system_prompt = (
+                "你是意图提取专家。根据对话历史上下文，"
+                "将用户的追问改写为完整、无歧义的检索查询语句。"
+                "消解代词、省略和指代，补全缺失的话题信息。"
+                "用 5-15 个中文词概括。只输出关键词，不要其他内容。"
+            )
+            user_content = (
+                f"对话历史：\n{context}\n\n"
+                f"当前追问：{user_message[:300]}"
+            )
+        else:
+            system_prompt = (
                 "你是意图提取专家。从用户消息中提取核心任务意图，"
                 "用 5-15 个中文词概括。只输出关键词，不要其他内容。"
-            )),
-            HumanMessage(content=user_message[:500]),  # 限制输入长度
+            )
+            user_content = user_message[:500]
+
+        response = await model.ainvoke([
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=user_content),
         ])
         refined = (response.content or "").strip()
         # 防止 LLM 返回过长内容
         return refined if refined and len(refined) <= 100 else user_message[:200]
     except Exception:
-        # 提炼失败不影响主流程，回退到原始消息
+        # 提炼失败 → 降级：至少拼接上下文，不丢失话题信息
+        if context:
+            return f"{context}\n当前追问：{user_message}"
         return user_message
 
 
@@ -412,6 +450,99 @@ def _extract_user_message(messages: list[BaseMessage]) -> str:
 
 
 # ==========================================================================
+# 上下文窗口构建 —— 解决 RAG 检索的语义断裂问题
+# ==========================================================================
+
+def _extract_message_text(msg: BaseMessage) -> str:
+    """从任意 LangChain 消息对象提取纯文本内容。
+
+    支持纯文本和多模态（content 为 list[dict]）两种格式。
+
+    Args:
+        msg: LangChain 消息对象（HumanMessage / AIMessage / ToolMessage 等）
+
+    Returns:
+        str: 提取的文本内容，失败返回空字符串
+    """
+    content = getattr(msg, 'content', '')
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and "text" in block
+        ]
+        return " ".join(parts)
+    return ""
+
+
+def _build_context_window(
+    messages: list[BaseMessage],
+    max_turns: int = 3,
+    max_chars: int = 600,
+) -> str:
+    """从消息历史构建最近 N 轮对话上下文窗口。
+
+    用于给 RAG 检索和意图提炼提供话题上下文，
+    解决用户省略主语 / 使用代词 / 指代不明时的语义断裂问题。
+
+    典型场景：
+        用户第1轮：查看明天的天气情况
+        助手第1轮：明天北京晴转多云…
+        用户第2轮：过两天的是怎么样的
+        →
+        上下文窗口：
+          用户：查看明天的天气情况
+          助手：明天北京晴转多云…
+          用户：过两天的是怎么样的
+
+    Args:
+        messages: 完整消息列表（按时间正序排列）
+        max_turns: 最多取最近 N 轮对话（一轮 = 用户消息 + 助手回复）
+        max_chars: 上下文文本最大字符数，超出时截断
+
+    Returns:
+        str: 格式化的对话上下文文本，无历史则返回空字符串
+    """
+    if not messages or len(messages) <= 1:
+        return ""
+
+    turns: list[str] = []
+    char_count = 0
+
+    # 从后往前遍历，收集最近 N 轮对话
+    for msg in reversed(messages):
+        if len(turns) >= max_turns * 2:  # 每轮 = 用户消息 + 助手回复，最多两条
+            break
+        if char_count >= max_chars:
+            break
+
+        if isinstance(msg, HumanMessage):
+            text = _extract_message_text(msg)
+            if text and text.strip():
+                line = f"用户：{text}"
+                turns.append(line)
+                char_count += len(line)
+        elif turns and hasattr(msg, 'content'):
+            # 只在已收集到用户消息后才收集助手回复（提供话题上下文）
+            text = _extract_message_text(msg)
+            if text and text.strip():
+                # 助手回复截断到 100 字符，只保留关键语义信号
+                short = text[:100] + "…" if len(text) > 100 else text
+                line = f"助手：{short}"
+                turns.append(line)
+                char_count += len(line)
+
+    if not turns:
+        return ""
+
+    # 反转回时间正序
+    turns.reverse()
+    return "\n".join(turns)
+
+
+# ==========================================================================
 # ToolRetrievalMiddleware
 # ==========================================================================
 
@@ -508,8 +639,8 @@ class ToolRetrievalMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
         # 缓存未命中 → 完整检索流程
         # ------------------------------------------------------------------
 
-        # 步骤 1：提炼用户意图（可选）
-        refined_query = await _refine_user_intent(user_message)
+        # 步骤 1：提炼用户意图（带对话历史上下文做指代消解）
+        refined_query = await _refine_user_intent(user_message, messages)
 
         # 步骤 2：向量检索 top-K 工具
         try:

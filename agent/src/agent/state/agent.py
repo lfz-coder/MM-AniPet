@@ -15,7 +15,8 @@ from langchain.agents import AgentState
 
 # Emotion 类型常量 —— Agent 回复情感 → 前端贴纸
 # 由 EmotionMiddleware 在 after_model 中设置
-EmotionType = Literal[
+# 仅仅是个性化设置，在执行对应的中间件之后进行主状态的填充，不调用 LLM【核心】，避免上下文以及 token 的开销
+EmotionType =  [
     "joy",       # 开心 / 大笑
     "love",      # 爱心 / 喜欢
     "praise",    # 点赞 / 夸奖
