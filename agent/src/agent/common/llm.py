@@ -45,6 +45,7 @@ model: BaseChatModel = ChatDeepSeek(
     api_key=os.getenv("DEEPSEEK_API_KEY"),
     base_url=os.getenv("DEEPSEEK_BASE_URL"),
     temperature=_cfg.llm_temperature,  # 从集中配置读取，默认 0.3
+    max_retries=3,  # Windows ProactorEventLoop 下 httpx 偶发连接中断，自动重试
 )
 
 # ---------------------------------------------------------------------------

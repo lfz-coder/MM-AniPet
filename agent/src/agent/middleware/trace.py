@@ -9,8 +9,8 @@
 
 1. Token 预算控制（before_model）：
    - 每轮 LLM 推理前检查剩余 token 预算
-   - 低于 0 → 注入熔断 HumanMessage，强制终止
-   - 低于 20% → 注入警告 HumanMessage
+   - 低于 20% → 轻量提醒（仅一次，不阻止执行）
+   - 低于 0 → 自动重置为满额（不阻止，通知前端）
 
 2. Token 消耗记录（after_model）：
    - 从 AIMessage 的 usage_metadata / response_metadata 提取 token 数据
@@ -49,8 +49,8 @@ Trace 记录结构（每轮一条，写入 state._trace_records）
     ┌─ before_model（预算检查 + 轮次开始）───────────────────────────┐
     │  1. 递增 _trace_turn_number                                    │
     │  2. 检查 _trace_token_budget_remaining                         │
-    │     ≤0 → 熔断终止 HumanMessage                                 │
-    │     <20% → 预算警告 HumanMessage                               │
+    │     ≤0 → 自动重置为 1,000,000（通知前端，不阻止）              │
+    │     <20% → 轻量提醒（仅一次）                                  │
     │  3. 记录 turn_start_time                                       │
     └─────────────────────────────────────────────────────────────────┘
                                ↓
@@ -106,8 +106,9 @@ from src.agent.middleware.loop_defense import _classify_error
 # 配置常量
 # ==========================================================================
 
-MAX_TOKEN_BUDGET = 100_000          # 会话级 Token 预算上限
+MAX_TOKEN_BUDGET = 1_000_000        # 会话级 Token 预算上限
 BUDGET_WARNING_RATIO = 0.8          # 消耗至 80% 时发出提醒
+BUDGET_RESET_COOLDOWN = 3           # 预算重置后至少过 N 轮才能再次提醒
 RESULT_PREVIEW_MAX_CHARS = 200      # 工具结果在 trace 中的最大截断长度
 TRACE_RECORD_MAX_COUNT = 50         # state 中 _trace_records 的最大条数
 
@@ -235,15 +236,18 @@ class AgentTraceMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
         state: AniPetState,
         runtime: Runtime[ContextSchema],
     ) -> dict[str, Any] | None:
-        """LLM 推理前：检查 token 预算，超限则注入熔断 HumanMessage。
+        """LLM 推理前：检查 token 预算，超限自动重置（不硬停）。
 
         执行流程：
         1. 递增 _trace_turn_number
         2. 检查 _trace_token_budget_remaining
-           ≤0 → 熔断终止（注入总结指令）
-           <20% → 预算警告
+           ≤0 → 自动重置预算 + 通知前端（不阻止执行）
+           <20% → 轻量提醒（不阻止执行）
         3. 记录 turn_start_time 用于延迟计算
         4. 清空当前轮 pending_tool_calls
+
+        设计理念：token 预算是提醒机制而非枷锁。用户付费使用 API，
+        不应被代码强制中断工作流。预算重置时通知前端即可。
 
         Args:
             state: 当前 Agent 状态
@@ -259,39 +263,66 @@ class AgentTraceMiddleware(AgentMiddleware[AniPetState, ContextSchema]):
 
         # ── 预算检查 ──────────────────────────────────────────────
         budget_remaining = state.get("_trace_token_budget_remaining", MAX_TOKEN_BUDGET)
-        warning_threshold = int(MAX_TOKEN_BUDGET * (1 - BUDGET_WARNING_RATIO))
+        budget_warning_threshold = int(MAX_TOKEN_BUDGET * (1 - BUDGET_WARNING_RATIO))
+        last_budget_reset_turn = state.get("_last_budget_reset_turn", 0)
         updates: dict[str, Any] = {
             "_trace_turn_number": turn,
             "_trace_token_budget_remaining": budget_remaining,
         }
 
         if budget_remaining <= 0:
-            # 预算耗尽 → 熔断终止
-            updates["messages"] = [
-                HumanMessage(
-                    content=(
-                        f"【Token 预算耗尽】你已消耗全部 {MAX_TOKEN_BUDGET} token "
-                        f"的会话预算（当前第 {turn} 轮推理）。\n"
-                        f"请立即总结已完成的工作：\n"
-                        f"1. 目前已完成了什么\n"
-                        f"2. 还有哪些未完成\n"
-                        f"3. 给用户的后续建议\n\n"
-                        f"不要再调用任何工具，直接输出总结。"
-                    )
-                )
-            ]
-            updates["_defense_intervention"] = "token_budget_exceeded"
-        elif budget_remaining <= warning_threshold:
+            # ── 预算耗尽 → 自动重置（不阻止，不弹窗）──────────────
+            budget_remaining = MAX_TOKEN_BUDGET
+            updates["_trace_token_budget_remaining"] = budget_remaining
+            updates["_last_budget_reset_turn"] = turn
+            updates["_budget_warning_issued"] = False  # 新一轮预算周期，重置警告标记
+            logger.info(
+                "Token 预算自动重置（第 %d 轮），追加 %s。已累计至少一轮预算周期。",
+                turn, f"{MAX_TOKEN_BUDGET:,}",
+            )
+            # 通知前端：预算已重置
+            try:
+                from langgraph.config import get_stream_writer
+                get_stream_writer()({
+                    "type": "token_budget",
+                    "action": "reset",
+                    "budget_total": MAX_TOKEN_BUDGET,
+                    "turn": turn,
+                    "message": f"会话 token 预算已自动重置为 {MAX_TOKEN_BUDGET:,}，Agent 继续执行。",
+                })
+            except Exception:
+                pass
+
+        elif (
+            budget_remaining <= budget_warning_threshold
+            and not state.get("_budget_warning_issued")
+            and (turn - last_budget_reset_turn) >= BUDGET_RESET_COOLDOWN
+        ):
+            # ── 预算偏低 → 轻量提醒（仅一次，有冷却期）────────────
             percent_used = int((1 - budget_remaining / MAX_TOKEN_BUDGET) * 100)
             updates["messages"] = [
                 HumanMessage(
                     content=(
-                        f"【Token 预算预警】你已消耗约 {percent_used}% 的会话 token 预算 "
-                        f"（剩余 {budget_remaining} / {MAX_TOKEN_BUDGET}）。\n"
-                        f"请精简后续操作，优先完成核心任务。"
+                        f"【Token 预算提醒】已消耗约 {percent_used}%，"
+                        f"剩余 {budget_remaining:,} / {MAX_TOKEN_BUDGET:,}。"
+                        f"请合理安排后续步骤，优先完成核心任务。"
+                        f"预算耗尽时会自动补充，无需担心工作中断。"
                     )
                 )
             ]
+            updates["_budget_warning_issued"] = True
+            # 通知前端：预算偏低
+            try:
+                from langgraph.config import get_stream_writer
+                get_stream_writer()({
+                    "type": "token_budget",
+                    "action": "warning",
+                    "percent_used": percent_used,
+                    "budget_remaining": budget_remaining,
+                    "budget_total": MAX_TOKEN_BUDGET,
+                })
+            except Exception:
+                pass
 
         # ── 记录 turn 开始时间（用于 after_model 计算 LLM 延迟）──
         self._turn_start_times[session_key] = time.time()

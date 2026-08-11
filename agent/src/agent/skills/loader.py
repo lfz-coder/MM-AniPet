@@ -7,9 +7,10 @@
   L2 - 完整指令（SKILL.md 正文）
        → 模型推理判断任务匹配某技能 → 调用 use_skill 工具 → 惰性加载
        → 完整正文作为 tool_result 注入下一轮推理上下文
-  L3 - 配套资源（scripts/、reference/）
+  L3 - 配套资源（scripts/、references/、assets/、examples/）
        → 技能执行过程中通过 read_file/run_shell 按需读取
        → 不进常驻上下文
+       → use_skill 返回值自动列出可用 L3 资源
 
 Skill 文件格式（与 Claude Code / Superpowers 标准 Skill 兼容）：
   ---
@@ -313,6 +314,115 @@ class SkillLoader:
             list[str]: 技能名称列表，按字母排序。
         """
         return [m.name for m in self.load_metas()]
+
+    # -------------------------------------------------------------------------
+    # L3 配套资源发现（scripts/、references/、assets/、examples/）
+    # -------------------------------------------------------------------------
+
+    # L3 子目录名 → 工具映射（读取用 read_file，执行用 run_shell）
+    _L3_DIRS: tuple[str, ...] = ("scripts", "references", "assets", "examples", "templates")
+    _L3_CONTENT_DIRS: tuple[str, ...] = ("references", "assets", "examples", "templates")
+    _L3_EXEC_DIRS: tuple[str, ...] = ("scripts",)
+
+    def list_l3_resources(self, name: str) -> dict[str, list[str]]:
+        """列出某技能的所有 L3 配套资源文件。
+
+        扫描 <skill_dir>/ 下的 scripts/、references/、assets/、examples/ 子目录，
+        返回按类别分组的文件名列表。
+
+        约定：
+          - scripts/    中的文件通过 run_shell 执行
+          - references/ 中的文件通过 read_file 读取（规则文档、API 文档等）
+          - assets/     中的文件通过 read_file 读取（模板、配置等）
+          - examples/   中的文件通过 read_file 读取（示例输入输出）
+
+        Args:
+            name: 技能名称（如 "file-cleanup"、"brandkit"）
+
+        Returns:
+            dict[str, list[str]]: 类别 → 文件名列表。
+                                  技能不存在或无 L3 资源时返回空字典。
+        """
+        body = self.load_body(name)
+        if body is None:
+            return {}
+
+        resources: dict[str, list[str]] = {}
+        for dirname in self._L3_DIRS:
+            d = body.dir_path / dirname
+            if d.is_dir():
+                files = sorted([
+                    p.name for p in d.iterdir() if p.is_file()
+                ])
+                if files:
+                    resources[dirname] = files
+        return resources
+
+    def resolve_resource_path(
+        self, name: str, category: str, filename: str
+    ) -> Path | None:
+        """解析 L3 资源的完整文件路径（含安全检查）。
+
+        安全检查：确保解析后的路径仍在 skill 目录内，防止路径穿越攻击。
+
+        Args:
+            name: 技能名称
+            category: 资源类别（"scripts" / "references" / "assets" / "examples"）
+            filename: 文件名（不含路径，如 "scan_temp.py"）
+
+        Returns:
+            Path | None: 资源文件的绝对路径。skill 不存在、类别无效、
+                         文件不存在或路径穿越时返回 None。
+        """
+        if category not in self._L3_DIRS:
+            logger.warning("无效的 L3 资源类别: %s", category)
+            return None
+
+        body = self.load_body(name)
+        if body is None:
+            return None
+
+        # 防止目录穿越：resolve 后必须仍在 skill 目录下
+        skill_root = body.dir_path.resolve()
+        target = (skill_root / category / filename).resolve()
+        try:
+            target.relative_to(skill_root)
+        except ValueError:
+            logger.warning("L3 资源路径穿越检测: %s", target)
+            return None
+
+        return target if target.is_file() else None
+
+    def get_l3_resources_text(self, name: str) -> str:
+        """生成 L3 资源清单的 Markdown 文本，用于注入 use_skill 返回值。
+
+        按类别分组列出所有可用资源文件名，并标注使用方式：
+          - scripts/ → run_shell
+          - references/ / assets/ / examples/ → read_file
+
+        Args:
+            name: 技能名称
+
+        Returns:
+            str: 格式化的资源清单文本。无资源时返回空字符串。
+        """
+        resources = self.list_l3_resources(name)
+        if not resources:
+            return ""
+
+        lines = ["## 配套资源（L3）", ""]
+        for category in self._L3_DIRS:
+            files = resources.get(category, [])
+            if not files:
+                continue
+            usage = "run_shell" if category in self._L3_EXEC_DIRS else "read_file"
+            lines.append(f"**{category}/**（通过 {usage} 使用）：")
+            for f in files:
+                lines.append(f"  - {f}")
+            lines.append("")
+
+        lines.append("需要使用上述资源时，请用对应的工具读取或执行。")
+        return "\n".join(lines)
 
     # -------------------------------------------------------------------------
     # 缓存管理

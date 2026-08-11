@@ -34,6 +34,7 @@ from langchain.agents.middleware import HumanInTheLoopMiddleware
 from langchain_core.messages import SystemMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.config import get_stream_writer
 
 from src.agent.common.context import ContextSchema
 from src.agent.common.llm import model
@@ -232,43 +233,93 @@ async def reload_mcp_tools() -> str:
 
 @tool
 async def use_skill(skill_name: str) -> str:
-    """加载指定技能的完整指令文本。
+    """加载指定技能的完整指令文本与配套资源清单。
 
     当你判断当前用户任务匹配某个技能的描述时，**必须先调用此工具**
     加载该技能的完整指令，然后再按照加载的指令执行任务。
 
     这是技能系统的第二层（L2）：你在系统提示中看到的只是技能的
-    简短描述（L1 元数据）。调用此工具后，完整的技能指令才会被
-    注入到你的上下文中，你才能在下一轮推理中遵循它们。
+    简短描述（L1 元数据）。调用此工具后，完整的技能指令和可用的
+    配套资源（L3）清单才会被注入到你的上下文中。
 
     参数:
-        skill_name: 技能名称，如 "brandkit"、"design-taste-frontend"。
+        skill_name: 技能名称，如 "brandkit"、"file-cleanup"。
                    必须与系统提示中列出的技能名称完全一致。
 
     返回:
-        技能的完整指令文本。如果技能不存在，返回错误提示及可用技能列表。
+        技能的完整指令文本 + 配套资源清单。
+        如果技能不存在，返回错误提示及可用技能列表。
 
-    注意:
+    重要规则:
         - 同一个技能在会话中只需加载一次（会被缓存）
+        - 加载后请**严格遵循**技能指令执行任务
+        - 任务全部完成后，必须在最终回复中输出「✅任务完成」作为结束标记
         - 如果技能不存在，会返回可用技能列表供你选择
-        - 加载后请严格遵循技能中的指令执行任务
     """
+    # 通知前端：技能加载开始
+    try:
+        writer = get_stream_writer()
+        writer({
+            "type": "skill",
+            "action": "loading",
+            "skill_name": skill_name,
+            "stage": "loading",
+        })
+    except Exception:
+        pass
+
     loader = get_skill_loader()
     body = loader.load_body(skill_name)
     if body is None:
         available = loader.list_skill_names()
         names_str = "、".join(available) if available else "(无可用技能)"
+        # 通知前端：技能未找到
+        try:
+            writer = get_stream_writer()
+            writer({
+                "type": "skill",
+                "action": "not_found",
+                "skill_name": skill_name,
+                "available": available,
+            })
+        except Exception:
+            pass
         return (
             f"技能 '{skill_name}' 不存在。\n\n"
             f"当前可用的技能有：{names_str}\n\n"
             f"请从上述列表中选择一个技能名称，或直接按常规方式完成任务。"
         )
+
+    # L3 资源清单
+    l3_text = loader.get_l3_resources_text(skill_name)
+    resources = loader.list_l3_resources(skill_name)
+
+    # 通知前端：技能加载成功
+    try:
+        writer = get_stream_writer()
+        writer({
+            "type": "skill",
+            "action": "activated",
+            "skill_name": body.name,
+            "description": body.description,
+            "body_length": len(body.body),
+            "l3_resources": {
+                category: len(files)
+                for category, files in resources.items()
+            },
+        })
+    except Exception:
+        pass
+
     return (
-        f"# 技能已加载: {body.name}\n\n"
+        f"# ✅ 技能已激活: {body.name}\n\n"
         f"{body.body}\n\n"
         f"---\n"
-        f"以上是 '{body.name}' 技能的完整指令。"
-        f"请严格遵循上述指令完成当前任务。"
+        f"## 执行要求\n\n"
+        f"1. 请严格遵循上述指令完成当前任务\n"
+        f"2. 所有步骤执行完毕后，在最终回复中输出 **「✅任务完成」** 标记\n"
+        f"3. 执行过程中如遇错误，请尝试修复或报告\n"
+        f"{chr(10) + l3_text if l3_text else ''}"
     )
 
 

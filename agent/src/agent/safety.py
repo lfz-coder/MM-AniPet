@@ -130,8 +130,8 @@ class SafetyGuard:
 
         分类逻辑：
         1. 原生工具：查找 TOOL_RISK 表
-        2. MCP 工具（mcp__ 前缀）：查询 MCP 适配器中的风险配置
-        3. 未知工具 → blocked（默认拒绝）
+        2. MCP 工具（mcp__ 前缀）：查询 MCP 适配器中的风险配置 → 无配置则 blocked
+        3. 未知内部工具 → confirm（默认需确认，走 HITL 审批）
         4. 检查参数中的路径是否在黑名单中 → blocked
 
         Args:
@@ -150,9 +150,13 @@ class SafetyGuard:
                     from src.agent.mcp.adapter import get_mcp_risk
                     risk = get_mcp_risk(tool_name)
                 except Exception:
-                    risk = "blocked"
+                    risk = "blocked"  # 未知 MCP 外部工具：默认禁止（外部来源不可信）
             else:
-                return "blocked"  # 未知工具一律禁止
+                # 未知内部工具：默认需确认（而非直接禁止）
+                # 新工具可能尚未注册到 TOOL_DEFINITIONS（如 use_skill），
+                # 走 confirm → HITL 审批流程，用户可人工放行。
+                # 这也提醒开发者：该工具需要尽快注册到 TOOL_DEFINITIONS。
+                risk = "confirm"
 
         # 提取可能存在的路径参数
         path = (

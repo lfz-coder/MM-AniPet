@@ -39,12 +39,6 @@ class TaskState(MessagesState):
         approval_tool: 等待审批的工具调用详情字典，与 tool_uses 中的单项格式一致。
         error: 执行过程中的错误信息，无错误时为空字符串。
         done: 任务完成标志，True 表示任务执行正常结束或被终止。
-        skill_name: 匹配到的技能脚本名称（如 "send_email"），
-            未匹配到技能时为空字符串。
-        skill_step_idx: 当前技能脚本中的步骤索引，从 0 开始。
-            每个步骤可能包含多轮 AI 交互。
-        skill_max_turns: 当前技能步骤允许的最大 AI 执行轮数，
-            防止单步骤陷入无限请求。
         mode: 执行模式标识，支持以下值：
             "react" - ReAct 模式，交替进行思考与工具调用；
             "chain" - 链式执行，按顺序依次调用工具；
@@ -70,10 +64,6 @@ class TaskState(MessagesState):
     approval_tool: dict             # 等待审批的工具调用详情
     error: str                      # 错误信息
     done: bool                      # 任务完成标志
-    # 技能脚本支持
-    skill_name: str                 # 匹配到的技能名称
-    skill_step_idx: int             # 当前步骤索引
-    skill_max_turns: int            # 当前步骤最大 AI 轮数
     # 执行模式支持
     mode: str                       # "react" | "chain" | "reflect" | "orchestrator" | "supervisor"
     sub_tasks: list[dict]           # orchestrator/supervisor 子任务列表
@@ -105,9 +95,6 @@ class TaskUpdate(TypedDict, total=False):
     approval_tool: dict
     error: str
     done: bool
-    skill_name: str
-    skill_step_idx: int
-    skill_max_turns: int
     # 执行模式支持
     mode: str
     sub_tasks: list[dict]

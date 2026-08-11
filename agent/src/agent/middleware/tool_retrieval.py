@@ -210,7 +210,7 @@ class SemanticCache:
         self,
         ttl: int = CACHE_TTL_SECONDS,
         max_entries: int = MAX_CACHE_ENTRIES_PER_SESSION,
-        similarity_threshold: float = SEMANTIC_SIMILARITY_THRESHOLD,
+        similarity_threshold: float = SEMANTIC_SIMILARITY_THRESHOLD, # 向量余弦相似度达到或超过这个数字，就认为两句话语义差不多，缓存命中
     ):
         self._ttl = ttl
         self._max_entries = max_entries
@@ -263,10 +263,10 @@ class SemanticCache:
 
         流程：
         1. 获取当前会话的缓存条目列表
-        2. 过滤过期条目
+        2. 原地过滤过期条目
         3. 向量化 query
         4. 逐个计算余弦相似度（内积，因为向量已 L2 归一化）
-        5. 找到相似度 ≥ 阈值的条目 → 命中，将该条目移到 LRU 末尾
+        5. 遍历全部候选，选取相似度最高且 ≥ 阈值的条目 → 命中，将该条目移到 LRU 末尾
 
         Args:
             query: 用户原始消息或提炼后的意图文本
@@ -279,13 +279,12 @@ class SemanticCache:
         if not entries:
             return None
 
-        # 提前过滤过期条目
+        # 提前过滤过期条目（原地修改列表，保留对象引用，不破坏LRU顺序）
         now = time.time()
-        entries = [e for e in entries if now - e.timestamp <= self._ttl]
+        entries[:] = [e for e in entries if now - e.timestamp <= self._ttl]
         if not entries:
             self._cache.pop(session_key, None)
             return None
-        self._cache[session_key] = entries
 
         # 语义匹配：需向量化 query
         if not ENABLE_SEMANTIC_CACHE:
@@ -297,14 +296,21 @@ class SemanticCache:
             return self._exact_lookup(query, entries)
 
         # 余弦相似度匹配（向量已 L2 归一化，内积 = 余弦相似度）
+        best_idx: int | None = None
+        best_similarity = 0.0
         for i, entry in enumerate(entries):
             similarity = float(np.dot(entry.query_embedding, query_emb))
-            if similarity >= self._similarity_threshold:
-                # 命中：移到 LRU 末尾（最近使用）
-                entry.access_count += 1
-                entries.pop(i)
-                entries.append(entry)
-                return entry.tool_names
+            if similarity >= self._similarity_threshold and similarity > best_similarity:
+                best_similarity = similarity
+                best_idx = i
+
+        if best_idx is not None:
+            hit_entry = entries.pop(best_idx)
+            hit_entry.access_count += 1
+            # 如需滑动TTL(访问续期)打开下面一行
+            # hit_entry.timestamp = time.time()
+            entries.append(hit_entry)
+            return hit_entry.tool_names
 
         return None
 
@@ -318,7 +324,7 @@ class SemanticCache:
             query: 用户原始消息文本
             entries: 当前会话的有效缓存条目列表
 
-        Returns:
+        Returns
             list[str] | None: 精确匹配命中的工具名称列表，未命中返回 None
         """
         for i, entry in enumerate(entries):
@@ -385,8 +391,9 @@ class SemanticCache:
         now = time.time()
         expired_keys: list[str] = []
         for key, entries in self._cache.items():
-            self._cache[key] = [e for e in entries if now - e.timestamp <= self._ttl]
-            if not self._cache[key]:
+            # entries[:] = ... 原地修改列表，不换新对象，保留剩余元素的LRU先后顺序
+            entries[:] = [e for e in entries if now - e.timestamp <= self._ttl]
+            if not entries:
                 expired_keys.append(key)
         for key in expired_keys:
             del self._cache[key]
